@@ -71,11 +71,35 @@ macOS 上优秀的剪贴板工具层出不穷（Paste 的高颜值卡片流、Ma
 
 ---
 
+## 快速开始（Phase 0 PoC）
+
+确保已安装 `rustup`（项目通过 `rust-toolchain.toml` 自动锁定 Rust `1.101.0`，macOS 下默认启用 `gpui_platform/runtime_shaders`，**无需安装完整 Xcode**）：
+
+```bash
+# 1. 编译 Release 版本（守护进程 + CLI + GPUI 视觉卡片抽屉）
+cargo build --release -p clipd -p clip-cli -p clip-ui
+
+# 2. 启动 Paste 风格底部卡片抽屉（会自动检测并拉起同目录的 clipd 守护进程）
+# 默认全局快捷键：macOS Cmd + Shift + V / Windows & Linux Alt + V
+./target/release/clip-ui
+
+# 3. 使用 CLI 查看守护进程状态与实时内存占用
+./target/release/clip-cli ping
+./target/release/clip-cli list
+./target/release/clip-cli search jtb
+
+# 4. 运行核心单测与 10 万条数据检索压测（实测 P50 0.69ms / P95 1.02ms）
+cargo test -p clip-core -p clip-store -p clip-ipc
+cargo test -p clip-store --release -- --ignored bench_100k_search --nocapture
+```
+
+---
+
 ## 研发路线图
 
 - [x] **立项调研与架构方案沉淀**（竞品分析、PRD、Rust + GPUI 架构设计）
-- [ ] **Phase 0（技术验证 PoC）**：Cargo Workspace 骨架、三端剪贴板监听、GPUI 底部无焦点浮窗与三端中文 IME 冒烟验证
-- [ ] **Phase 1（MVP 极速版）**：多格式采集去重、SQLite+CAS 存储、Paste 风格横向卡片流 & Pinboards、拼音/模糊搜索、无感自动回贴、隐私防线
+- [x] **Phase 0（技术验证 PoC）**：Cargo Workspace 骨架、macOS 原生剪贴板监听与隐私拦截、负序 FTS5 + 拼音 + `nucleo` 10 万条毫秒级检索（P95 1.02 ms）、GPUI 0.3.0 Paste 风格底部无焦点抽屉与中文 IME 搜索框
+- [ ] **Phase 1（MVP 极速版）**：Windows/Linux 原生事件监听与自动回贴、自定义 Pinboards 增删改与拖拽归档、完整设置面板、多显示器光标所在屏弹出
 - [ ] **Phase 2（进阶提效版）**：Paste Stack 粘贴队列、文本转换管道、智能列表、原生零体积图片 OCR、卡片内联编辑与大图预览
 - [ ] **Phase 3（跨端同步与生态版）**：BYOS 端到端加密同步（WebDAV / S3 / 局域网 P2P）、SQLCipher 加密、`clip-cli` 与脚本扩展、三端安装包自动发布
 

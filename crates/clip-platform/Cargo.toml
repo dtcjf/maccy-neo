@@ -1,0 +1,18 @@
+[package]
+name = "clip-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clip-core = { path = "../clip-core" }
+image.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSData", "NSArray", "NSURL"] }
+objc2-app-kit = { workspace = true, features = ["NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+arboard.workspace = true
