@@ -1,5 +1,5 @@
 use crate::AutoPaster;
-use crate::macos::clipboard::frontmost_app_info;
+use crate::macos::clipboard::{SELF_PASTE_MARKER_TYPE, frontmost_app_info};
 use anyhow::Result;
 use clip_core::{ActiveAppInfo, PasteOutcome, PastePayload};
 use objc2::rc::autoreleasepool;
@@ -57,6 +57,12 @@ impl AutoPaster for MacAutoPaster {
             let pb = NSPasteboard::generalPasteboard();
             pb.clearContents();
 
+            let mark_self_paste = || {
+                let marker_ty = NSString::from_str(SELF_PASTE_MARKER_TYPE);
+                let empty = NSData::new();
+                pb.setData_forType(Some(&empty), &marker_ty);
+            };
+
             if let Some(ref img_path) = payload.image_path
                 && !payload.plain_text_only
             {
@@ -64,6 +70,7 @@ impl AutoPaster for MacAutoPaster {
                 let data = NSData::with_bytes(&bytes);
                 let png_ty = NSString::from_str("public.png");
                 pb.setData_forType(Some(&data), &png_ty);
+                mark_self_paste();
                 return Ok(());
             }
 
@@ -85,6 +92,7 @@ impl AutoPaster for MacAutoPaster {
                 let text_ns = NSString::from_str(&joined);
                 pb.setString_forType(&text_ns, &text_ty);
             }
+            mark_self_paste();
             Ok(())
         })
     }

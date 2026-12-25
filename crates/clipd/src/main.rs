@@ -27,8 +27,7 @@ struct DaemonState {
     ignored_privacy_count: AtomicU64,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -55,79 +54,108 @@ async fn main() -> Result<()> {
     });
 
     let running = Arc::new(AtomicBool::new(true));
-    let watcher_state = Arc::clone(&state);
-    let watcher_running = Arc::clone(&running);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    // Spawn dedicated lightweight OS thread for clipboard monitoring.
-    let watcher_handle = std::thread::Builder::new()
-        .name("clip-watcher".into())
-        .spawn(move || {
-            let privacy = PrivacyConfig::default();
-            let mut watcher = match create_watcher() {
-                Ok(w) => w,
-                Err(err) => {
-                    error!(?err, "failed to initialize platform clipboard watcher");
-                    return;
+    // Run Tokio IPC server on a background thread so the main thread stays free to
+    // drive the platform clipboard watcher (required on macOS for CFRunLoopGetMain(),
+    // which refreshes AppKit's cached NSWorkspace.frontmostApplication).
+    let ipc_state = Arc::clone(&state);
+    let ipc_running = Arc::clone(&running);
+    let ipc_socket = args.socket;
+    let ipc_handle = std::thread::Builder::new()
+        .name("clip-ipc".into())
+        .spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+
+            let ipc_running_inner = Arc::clone(&ipc_running);
+            let res = rt.block_on(async move {
+                #[cfg(unix)]
+                {
+                    run_unix_ipc(
+                        ipc_socket.unwrap_or_else(default_endpoint_path),
+                        ipc_state,
+                        ipc_running_inner,
+                        shutdown_rx,
+                    )
+                    .await
                 }
-            };
-            while watcher_running.load(Ordering::Relaxed) {
-                match watcher.poll_or_wait(Duration::from_millis(500)) {
-                    Ok(Some(payload)) => {
-                        if watcher_state.paused.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if let Some(reason) = should_ignore(&payload, &privacy) {
-                            if !matches!(reason, clip_core::PrivacyRejection::EmptyPayload) {
-                                watcher_state
-                                    .ignored_privacy_count
-                                    .fetch_add(1, Ordering::Relaxed);
-                                info!(
-                                    ?reason,
-                                    app = %payload.source_app.app_name,
-                                    "privacy filter blocked clipboard capture"
-                                );
-                            }
-                            continue;
-                        }
-                        if let Ok(mut store) = watcher_state.store.lock() {
-                            match store.ingest(&payload) {
-                                Ok(item) => {
-                                    info!(
-                                        id = item.id,
-                                        kind = item.kind.as_str(),
-                                        app = %item.source_app_name,
-                                        bytes = item.byte_size,
-                                        "captured clipboard item"
-                                    );
-                                }
-                                Err(err) => warn!(?err, "failed to ingest clipboard item"),
-                            }
-                        }
+
+                #[cfg(windows)]
+                {
+                    let _ = ipc_socket;
+                    run_windows_ipc(ipc_state, ipc_running_inner, shutdown_rx).await
+                }
+            });
+
+            ipc_running.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            clip_platform::macos::stop_main_run_loop();
+            res
+        })?;
+
+    run_clipboard_watcher(Arc::clone(&state), Arc::clone(&running));
+
+    running.store(false, Ordering::Relaxed);
+    let _ = shutdown_tx.send(());
+    let ipc_res = ipc_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("clip-ipc thread panicked"))?;
+    ipc_res?;
+    info!("clipd shutdown cleanly");
+    Ok(())
+}
+
+fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
+    let privacy = PrivacyConfig::default();
+    let mut watcher = match create_watcher() {
+        Ok(w) => w,
+        Err(err) => {
+            error!(?err, "failed to initialize platform clipboard watcher");
+            return;
+        }
+    };
+    while running.load(Ordering::Relaxed) {
+        match watcher.poll_or_wait(Duration::from_millis(500)) {
+            Ok(Some(payload)) => {
+                if state.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(reason) = should_ignore(&payload, &privacy) {
+                    if !matches!(reason, clip_core::PrivacyRejection::EmptyPayload) {
+                        state.ignored_privacy_count.fetch_add(1, Ordering::Relaxed);
+                        info!(
+                            ?reason,
+                            app = %payload.source_app.app_name,
+                            "privacy filter blocked clipboard capture"
+                        );
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(?err, "clipboard watcher error");
-                        std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                if let Ok(mut store) = state.store.lock() {
+                    match store.ingest(&payload) {
+                        Ok(item) => {
+                            info!(
+                                id = item.id,
+                                kind = item.kind.as_str(),
+                                app = %item.source_app_name,
+                                bytes = item.byte_size,
+                                "captured clipboard item"
+                            );
+                        }
+                        Err(err) => warn!(?err, "failed to ingest clipboard item"),
                     }
                 }
             }
-        })?;
-
-    #[cfg(unix)]
-    run_unix_ipc(
-        args.socket.unwrap_or_else(default_endpoint_path),
-        Arc::clone(&state),
-        Arc::clone(&running),
-    )
-    .await?;
-
-    #[cfg(windows)]
-    run_windows_ipc(Arc::clone(&state), Arc::clone(&running)).await?;
-
-    running.store(false, Ordering::Relaxed);
-    let _ = watcher_handle.join();
-    info!("clipd shutdown cleanly");
-    Ok(())
+            Ok(None) => {}
+            Err(err) => {
+                warn!(?err, "clipboard watcher error");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -135,8 +163,10 @@ async fn run_unix_ipc(
     socket_path: PathBuf,
     state: Arc<DaemonState>,
     running: Arc<AtomicBool>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     use tokio::net::UnixListener;
+    use tokio::signal::unix::{SignalKind, signal};
 
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -146,12 +176,23 @@ async fn run_unix_ipc(
     }
 
     let listener = UnixListener::bind(&socket_path)?;
+    let mut sigterm = signal(SignalKind::terminate())?;
     info!(socket = %socket_path.display(), "clipd IPC listening");
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("received Ctrl-C, stopping clipd");
+                running.store(false, Ordering::Relaxed);
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, stopping clipd");
+                running.store(false, Ordering::Relaxed);
+                break;
+            }
+            _ = &mut shutdown_rx => {
+                info!("received internal shutdown signal, stopping clipd");
                 running.store(false, Ordering::Relaxed);
                 break;
             }
@@ -182,7 +223,11 @@ async fn run_unix_ipc(
 }
 
 #[cfg(windows)]
-async fn run_windows_ipc(state: Arc<DaemonState>, running: Arc<AtomicBool>) -> Result<()> {
+async fn run_windows_ipc(
+    state: Arc<DaemonState>,
+    running: Arc<AtomicBool>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let pipe_name = r"\\.\pipe\maccy-neo";
     info!(pipe = pipe_name, "clipd IPC listening");
@@ -191,6 +236,10 @@ async fn run_windows_ipc(state: Arc<DaemonState>, running: Arc<AtomicBool>) -> R
         let mut server = ServerOptions::new().create(pipe_name)?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                running.store(false, Ordering::Relaxed);
+                break;
+            }
+            _ = &mut shutdown_rx => {
                 running.store(false, Ordering::Relaxed);
                 break;
             }

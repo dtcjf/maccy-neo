@@ -1,7 +1,9 @@
 pub mod clipboard;
 pub mod paste;
 
-pub use clipboard::{MacClipboardWatcher, frontmost_app_info, write_concealed_marker_item};
+pub use clipboard::{
+    MacClipboardWatcher, frontmost_app_info, stop_main_run_loop, write_concealed_marker_item,
+};
 pub use paste::MacAutoPaster;
 
 /// Reads live resident memory size via Mach `task_info(MACH_TASK_BASIC_INFO)`.
