@@ -146,7 +146,7 @@ impl SearchInput {
     }
 
     fn cursor_left(&mut self, _: &CursorLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() {
+        if self.content.is_empty() && !self.is_composing_ime() {
             cx.propagate();
             return;
         }
@@ -158,7 +158,7 @@ impl SearchInput {
     }
 
     fn cursor_right(&mut self, _: &CursorRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() {
+        if self.content.is_empty() && !self.is_composing_ime() {
             cx.propagate();
             return;
         }
@@ -170,10 +170,18 @@ impl SearchInput {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() && !self.is_composing_ime() {
+            cx.propagate();
+            return;
+        }
         self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() && !self.is_composing_ime() {
+            cx.propagate();
+            return;
+        }
         self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
     }
 
@@ -198,7 +206,7 @@ impl SearchInput {
             }
             self.select_to(prev, window, cx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.apply_text_replacement(None, "", window, cx);
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,13 +217,13 @@ impl SearchInput {
             }
             self.select_to(next, window, cx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.apply_text_replacement(None, "", window, cx);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let single_line = text.replace(['\r', '\n'], " ");
-            self.replace_text_in_range(None, &single_line, window, cx);
+            self.apply_text_replacement(None, &single_line, window, cx);
         }
     }
 
@@ -234,7 +242,7 @@ impl SearchInput {
         if self.space_triggers_quick_look && self.content.is_empty() && !self.is_composing_ime() {
             cx.emit(SearchInputEvent::ToggleQuickLook);
         } else {
-            self.replace_text_in_range(None, " ", window, cx);
+            self.apply_text_replacement(None, " ", window, cx);
         }
     }
 
@@ -243,8 +251,38 @@ impl SearchInput {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
-            self.replace_text_in_range(None, "", window, cx);
+            self.apply_text_replacement(None, "", window, cx);
         }
+    }
+
+    fn apply_text_replacement(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+
+        let updated = format!(
+            "{}{}{}",
+            &self.content[0..range.start],
+            new_text,
+            &self.content[range.end..]
+        );
+        self.content = updated.clone().into();
+        let new_cursor = range.start + new_text.len();
+        self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(SearchInputEvent::Changed);
+        cx.notify();
     }
 
     fn on_mouse_down(
@@ -443,27 +481,18 @@ impl EntityInputHandler for SearchInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        let updated = format!(
-            "{}{}{}",
-            &self.content[0..range.start],
-            new_text,
-            &self.content[range.end..]
-        );
-        self.content = updated.clone().into();
-        let new_cursor = range.start + new_text.len();
-        self.selected_range = new_cursor..new_cursor;
-        self.selection_reversed = false;
-        self.marked_range = None;
-
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(SearchInputEvent::Changed);
-        cx.notify();
+        // 中文等 IME 激活时，macOS 会先将 Space 送入 inputContext 并直接调用 insertText(" ")，
+        // 绕过 GPUI KeyBinding("space")；在空搜索框且非组字态时拦截单个空格触发 Quick Look。
+        if self.space_triggers_quick_look
+            && self.content.is_empty()
+            && !self.is_composing_ime()
+            && range_utf16.as_ref().is_none_or(|r| r.is_empty())
+            && matches!(new_text, " " | "\u{3000}")
+        {
+            cx.emit(SearchInputEvent::ToggleQuickLook);
+            return;
+        }
+        self.apply_text_replacement(range_utf16, new_text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(

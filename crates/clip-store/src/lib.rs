@@ -95,6 +95,22 @@ impl ClipStore {
         path.exists().then(|| path.to_string_lossy().to_string())
     }
 
+    /// 返回历史记录中出现过的所有有效 `source_app_id`，用于后台补齐或升级应用图标缓存。
+    pub fn distinct_app_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT source_app_id FROM clips
+             WHERE source_app_id IS NOT NULL
+               AND source_app_id != ''
+               AND source_app_id != 'unknown'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     fn ensure_default_pinboard(&self) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO pinboards (id, name, icon, color, sort_order) VALUES (1, '常用置顶', '★', ?1, 0)",

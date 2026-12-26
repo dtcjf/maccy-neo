@@ -1,5 +1,6 @@
 use crate::drawer::DrawerView;
 use crate::theme::ThemePalette;
+use crate::window_ctrl;
 use clip_core::{ClipItem, ThemeMode};
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use gpui::{
@@ -151,10 +152,14 @@ impl EditClipView {
         view
     }
 
-    fn cancel(&mut self, _: &EditorCancel, _window: &mut Window, cx: &mut Context<Self>) {
+    fn cancel(&mut self, _: &EditorCancel, window: &mut Window, cx: &mut Context<Self>) {
+        window_ctrl::hide_window_native(window);
+        window.remove_window();
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.close_edit_window(true, Some(drawer_win), cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.close_edit_window(true, Some(drawer_win), cx);
+            });
         });
     }
 
@@ -190,8 +195,10 @@ impl EditClipView {
                 v.saving = false;
                 match resp {
                     Ok(IpcResponse::Clip { clip: Some(_) }) => {
-                        let _ = drawer.update(cx, |d, drawer_win, cx| {
-                            d.on_clip_edited(drawer_win, cx);
+                        cx.defer(move |cx| {
+                            let _ = drawer.update(cx, |d, drawer_win, cx| {
+                                d.on_clip_edited(drawer_win, cx);
+                            });
                         });
                     }
                     Ok(IpcResponse::Error { message }) => {
@@ -772,6 +779,7 @@ impl Render for EditClipView {
             // Header
             .child(
                 div()
+                    .rounded_t(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -879,6 +887,7 @@ impl Render for EditClipView {
             // Footer hint
             .child(
                 div()
+                    .rounded_b(px(13.0))
                     .px(px(16.0))
                     .py(px(8.0))
                     .bg(theme.card_footer_bg)

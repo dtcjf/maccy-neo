@@ -3,6 +3,7 @@ use crate::drawer::DrawerView;
 use crate::search_input::SearchInput;
 use crate::theme::ThemePalette;
 use crate::tray_hotkey::format_hotkey_label;
+use crate::window_ctrl;
 use clip_core::{AppConfig, DockPosition, ThemeMode};
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use gpui::{
@@ -70,10 +71,14 @@ impl SettingsView {
         }
     }
 
-    fn close_self(&mut self, _: &CloseSettings, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_self(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
+        window_ctrl::hide_window_native(window);
+        window.remove_window();
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.close_settings_window(true, Some(drawer_win), cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.close_settings_window(true, Some(drawer_win), cx);
+            });
         });
     }
 
@@ -236,6 +241,7 @@ impl Render for SettingsView {
             // Header
             .child(
                 div()
+                    .rounded_t(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()

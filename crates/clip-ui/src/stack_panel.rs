@@ -1,5 +1,6 @@
 use crate::drawer::DrawerView;
 use crate::theme::ThemePalette;
+use crate::window_ctrl;
 use clip_core::{ClipKind, PastePayload, StackEntry, StackMode, StackState, ThemeMode};
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use clip_platform::{AutoPaster, create_paster};
@@ -42,6 +43,7 @@ impl StackPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let appearance_sub = window.observe_window_appearance({
             let view = cx.entity().downgrade();
             move |_, cx| {
@@ -96,9 +98,13 @@ impl StackPanelView {
         cx.notify();
     }
 
-    fn close_self(&mut self, _: &CloseStackPanel, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_self(&mut self, _: &CloseStackPanel, window: &mut Window, cx: &mut Context<Self>) {
+        window_ctrl::hide_window_native(window);
+        window.remove_window();
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |d, _, cx| d.close_stack_window(cx));
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |d, _, cx| d.close_stack_window(cx));
+        });
     }
 
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
@@ -394,6 +400,7 @@ impl Render for StackPanelView {
             // Header
             .child(
                 div()
+                    .rounded_t(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -621,6 +628,7 @@ impl Render for StackPanelView {
             // Action footer
             .child(
                 div()
+                    .rounded_b(px(13.0))
                     .px(px(12.0))
                     .py(px(9.0))
                     .bg(theme.card_footer_bg)

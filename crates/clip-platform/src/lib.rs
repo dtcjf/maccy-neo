@@ -124,14 +124,18 @@ pub fn reveal_in_file_manager(path: &str) -> Result<()> {
 }
 
 /// Extracts and caches an application's icon PNG, returning its vibrant dominant RGB color if detected.
-pub fn extract_app_icon_and_color(app_id: &str, dest_png: &std::path::Path) -> Option<u32> {
+pub fn extract_app_icon_and_color(
+    app_id: &str,
+    pid: Option<i32>,
+    dest_png: &std::path::Path,
+) -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        macos::extract_app_icon_and_color(app_id, dest_png)
+        macos::extract_app_icon_and_color(app_id, pid, dest_png)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app_id, dest_png);
+        let _ = (app_id, pid, dest_png);
         None
     }
 }

@@ -1,55 +1,149 @@
-use image::{ImageFormat, RgbaImage};
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSRunningApplication, NSWorkspace,
+};
 use objc2_foundation::{NSDictionary, NSSize, NSString};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-const ICON_SIZE: u32 = 48;
+/// 128×128 物理像素，保证 Retina 2x/3x 屏幕下 Paste 风格大图标（36pt）清晰锐利
+const ICON_SIZE: u32 = 128;
 
-/// Extracts the macOS app icon for `bundle_id`, saves a lightweight 48x48 PNG to `dest_png`,
-/// and returns the dominant vibrant RGB accent color extracted from the icon pixels (if any).
-pub fn extract_app_icon_and_color(bundle_id: &str, dest_png: &Path) -> Option<u32> {
+/// Extracts the macOS app icon for `bundle_id` (optionally falling back to `pid`), saves a crisp
+/// 128×128 8-bit RGBA PNG to `dest_png`, and returns the dominant vibrant RGB accent color (if any).
+pub fn extract_app_icon_and_color(
+    bundle_id: &str,
+    pid: Option<i32>,
+    dest_png: &Path,
+) -> Option<u32> {
     if bundle_id.is_empty() || bundle_id == "unknown" {
         return None;
     }
 
-    // Fast path: if the PNG is already cached on disk, compute dominant color directly without AppKit.
+    // 快速路径：若磁盘已缓存且分辨率已达标，直接复用并提取主色调
     if dest_png.exists()
+        && image::image_dimensions(dest_png)
+            .map(|(w, h)| w >= ICON_SIZE && h >= ICON_SIZE)
+            .unwrap_or(false)
         && let Ok(img) = image::open(dest_png)
     {
         return dominant_color_from_rgba(&img.to_rgba8());
     }
 
     let png_bytes = autoreleasepool(|_| -> Option<Vec<u8>> {
-        let ws = NSWorkspace::sharedWorkspace();
-        let bid = NSString::from_str(bundle_id);
-        let url = ws.URLForApplicationWithBundleIdentifier(&bid)?;
-        let app_path = url.path()?;
-        let ns_img = ws.iconForFile(&app_path);
+        let ns_img = resolve_ns_image(bundle_id, pid)?;
         ns_img.setSize(NSSize::new(ICON_SIZE as f64, ICON_SIZE as f64));
         let tiff = ns_img.TIFFRepresentation()?;
-        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let rep = select_best_bitmap_rep(&tiff)?;
         let props = NSDictionary::new();
-        let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+        let png =
+            unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
         Some(png.to_vec())
     })?;
 
     let decoded = image::load_from_memory(&png_bytes).ok()?;
-    let resized = decoded.thumbnail(ICON_SIZE, ICON_SIZE);
+    let resized = decoded.resize_exact(ICON_SIZE, ICON_SIZE, FilterType::Lanczos3);
     let rgba = resized.to_rgba8();
     let accent = dominant_color_from_rgba(&rgba);
 
+    // 统一保存为标准 8-bit RGBA PNG，采用临时文件原子替换避免 UI 读到半成品
     if let Some(parent) = dest_png.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let mut png_out = Cursor::new(Vec::new());
-    if resized.write_to(&mut png_out, ImageFormat::Png).is_ok() {
-        let _ = fs::write(dest_png, png_out.into_inner());
+    if DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut png_out, ImageFormat::Png)
+        .is_ok()
+    {
+        let tmp_path = dest_png.with_extension("png.tmp");
+        if fs::write(&tmp_path, png_out.into_inner()).is_ok()
+            && fs::rename(&tmp_path, dest_png).is_err()
+        {
+            let _ = fs::remove_file(&tmp_path);
+        }
     }
 
     accent
+}
+
+/// 按优先级查找应用图标：运行中 PID -> 同 bundle_id 运行中实例 -> LaunchServices 路径
+fn resolve_ns_image(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImage>> {
+    let ws = NSWorkspace::sharedWorkspace();
+
+    if let Some(pid) = pid
+        && pid > 0
+        && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+    {
+        if let Some(icon) = app.icon() {
+            return Some(icon);
+        }
+        if let Some(path) = app
+            .bundleURL()
+            .or_else(|| app.executableURL())
+            .and_then(|u| u.path())
+        {
+            return Some(ws.iconForFile(&path));
+        }
+    }
+
+    let bid = NSString::from_str(bundle_id);
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bid);
+    for app in running.iter() {
+        if let Some(icon) = app.icon() {
+            return Some(icon);
+        }
+        if let Some(path) = app
+            .bundleURL()
+            .or_else(|| app.executableURL())
+            .and_then(|u| u.path())
+        {
+            return Some(ws.iconForFile(&path));
+        }
+    }
+
+    if let Some(url) = ws.URLForApplicationWithBundleIdentifier(&bid)
+        && let Some(app_path) = url.path()
+    {
+        return Some(ws.iconForFile(&app_path));
+    }
+
+    None
+}
+
+/// 从多分辨率 TIFF 中挑选像素尺寸最合适的 `NSBitmapImageRep`（避免误选 16×16 缩略层）
+fn select_best_bitmap_rep(tiff: &objc2_foundation::NSData) -> Option<Retained<NSBitmapImageRep>> {
+    let reps = NSBitmapImageRep::imageRepsWithData(tiff);
+    let mut best_large: Option<(i64, Retained<NSBitmapImageRep>)> = None;
+    let mut best_any: Option<(i64, Retained<NSBitmapImageRep>)> = None;
+
+    for rep in reps.iter() {
+        let Ok(bitmap) = rep.downcast::<NSBitmapImageRep>() else {
+            continue;
+        };
+        let w = bitmap.pixelsWide() as i64;
+        let h = bitmap.pixelsHigh() as i64;
+        let area = w.saturating_mul(h);
+        if area <= 0 {
+            continue;
+        }
+        if w >= ICON_SIZE as i64 && h >= ICON_SIZE as i64 {
+            // 优先选 >= 128px 中最紧凑的一层，减少无谓的 1024px 大图解码开销
+            if best_large.as_ref().is_none_or(|(best_a, _)| area < *best_a) {
+                best_large = Some((area, bitmap.clone()));
+            }
+        }
+        if best_any.as_ref().is_none_or(|(best_a, _)| area > *best_a) {
+            best_any = Some((area, bitmap));
+        }
+    }
+
+    best_large
+        .or(best_any)
+        .map(|(_, rep)| rep)
+        .or_else(|| NSBitmapImageRep::imageRepWithData(tiff))
 }
 
 /// Computes a vibrant dominant RGB accent color from an RGBA app icon, ignoring transparent,
@@ -125,9 +219,11 @@ mod tests {
     fn extracts_finder_icon_on_macos() {
         let out = std::env::temp_dir().join("maccy-neo-finder-icon-test.png");
         let _ = fs::remove_file(&out);
-        let color = extract_app_icon_and_color("com.apple.finder", &out);
+        let color = extract_app_icon_and_color("com.apple.finder", None, &out);
         assert!(out.exists(), "expected Finder PNG icon to be written");
         assert!(color.is_some(), "expected Finder accent color to be extracted");
+        let (w, h) = image::image_dimensions(&out).expect("valid PNG dimensions");
+        assert_eq!((w, h), (ICON_SIZE, ICON_SIZE));
         let _ = fs::remove_file(&out);
     }
 }

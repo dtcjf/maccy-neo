@@ -227,6 +227,7 @@ impl DrawerView {
             KeyBinding::new("cmd-]", NextPinboard, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-]", NextPinboard, Some("Drawer")),
+            KeyBinding::new("space", ToggleQuickLook, Some("Drawer")),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-y", ToggleQuickLook, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
@@ -836,16 +837,36 @@ impl DrawerView {
         if self.items.is_empty() || self.active_modal.is_some() {
             return;
         }
-        if self.multi_selected.is_empty()
-            && let Some(cur) = self.items.get(self.selected_idx)
-        {
-            self.multi_selected.push(cur.id);
-        }
         let next = if delta < 0 {
             self.selected_idx.saturating_sub((-delta) as usize)
         } else {
             (self.selected_idx + delta as usize).min(self.items.len() - 1)
         };
+        if next == self.selected_idx {
+            return;
+        }
+        if self.multi_selected.is_empty()
+            && let Some(cur) = self.items.get(self.selected_idx)
+        {
+            self.multi_selected.push(cur.id);
+        }
+        // 按反方向回退到已选中末尾的前一项时，收缩多选区
+        let cur_id = self.items[self.selected_idx].id;
+        let next_id = self.items[next].id;
+        if self.multi_selected.len() >= 2
+            && self.multi_selected.last() == Some(&cur_id)
+            && self.multi_selected.contains(&next_id)
+        {
+            self.multi_selected.pop();
+            if self.multi_selected.len() <= 1 {
+                self.multi_selected.clear();
+            }
+            self.selected_idx = next;
+            self.context_menu = None;
+            self.ensure_selected_visible(window);
+            cx.notify();
+            return;
+        }
         self.range_select_to(next, window, cx);
     }
 
@@ -1569,10 +1590,7 @@ impl DrawerView {
 
     pub fn close_stack_window(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.stack_window.take() {
-            let _ = handle.update(cx, |_, w, _| {
-                window_ctrl::hide_window_native(w);
-                w.remove_window();
-            });
+            close_child_window(handle, cx);
         }
         cx.notify();
     }
@@ -1984,10 +2002,7 @@ impl DrawerView {
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.edit_window.take() {
-            let _ = handle.update(cx, |_, w, _| {
-                window_ctrl::hide_window_native(w);
-                w.remove_window();
-            });
+            close_child_window(handle, cx);
         }
         if refocus_drawer
             && let Some(win) = drawer_window
@@ -2065,10 +2080,7 @@ impl DrawerView {
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window.take() {
-            let _ = handle.update(cx, |_, w, _| {
-                window_ctrl::hide_window_native(w);
-                w.remove_window();
-            });
+            close_child_window(handle, cx);
         }
         if refocus_drawer
             && self.drawer_visible.get()
@@ -2336,10 +2348,7 @@ impl DrawerView {
         cx: &mut Context<Self>,
     ) {
         if let Some(ql_handle) = self.quick_look_window.take() {
-            let _ = ql_handle.update(cx, |_, ql_win, _| {
-                window_ctrl::hide_window_native(ql_win);
-                ql_win.remove_window();
-            });
+            close_child_window(ql_handle, cx);
         }
         if refocus_drawer
             && let Some(win) = drawer_window
@@ -2359,10 +2368,23 @@ impl DrawerView {
             return;
         };
         if ql_handle
-            .update(cx, |ql_view, _, cx| ql_view.set_item(item, cx))
+            .update(cx, |ql_view, _, cx| ql_view.set_item(item.clone(), cx))
             .is_err()
         {
-            self.quick_look_window = None;
+            // 若当前处于预览窗自身回调栈内，推迟至本轮结束后同步，避免误判为窗口已销毁
+            let drawer = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                if ql_handle
+                    .update(cx, |ql_view, _, cx| ql_view.set_item(item, cx))
+                    .is_err()
+                {
+                    let _ = drawer.update(cx, |view, _| {
+                        if view.quick_look_window == Some(ql_handle) {
+                            view.quick_look_window = None;
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -3813,6 +3835,25 @@ impl Render for DrawerView {
             .when_some(context_menu_el, |el, menu| el.child(menu))
             .when_some(pinboard_menu_el, |el, menu| el.child(menu))
             .when_some(modal_el, |el, modal| el.child(modal))
+    }
+}
+
+/// 关闭并移除子窗口；若当前正处于该子窗口的回调栈内导致 `handle.update` 重入失败，
+/// 则自动通过 `cx.defer` 推迟至本轮更新结束后执行关闭，彻底避免窗口卡死在屏幕上。
+fn close_child_window<V: 'static>(handle: WindowHandle<V>, cx: &mut App) {
+    let closed_now = handle
+        .update(cx, |_, w, _| {
+            window_ctrl::hide_window_native(w);
+            w.remove_window();
+        })
+        .is_ok();
+    if !closed_now {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, w, _| {
+                window_ctrl::hide_window_native(w);
+                w.remove_window();
+            });
+        });
     }
 }
 

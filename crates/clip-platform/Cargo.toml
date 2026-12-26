@@ -12,7 +12,7 @@ image.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSString", "NSData", "NSArray", "NSURL", "NSGeometry", "NSObject", "NSDictionary"] }
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSWindow", "NSView", "NSScreen", "NSEvent", "NSImage", "NSBitmapImageRep"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSWindow", "NSView", "NSScreen", "NSEvent", "NSImage", "NSImageRep", "NSBitmapImageRep"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 arboard.workspace = true

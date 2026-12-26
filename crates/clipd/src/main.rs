@@ -8,7 +8,7 @@ use clip_platform::{
     create_watcher, current_process_rss_kb, extract_app_icon_and_color, recognize_image_text,
 };
 use clip_store::ClipStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -40,6 +40,7 @@ struct DaemonState {
     ignored_privacy_count: AtomicU64,
     link_tx: mpsc::UnboundedSender<(i64, String)>,
     ocr_tx: mpsc::UnboundedSender<(i64, PathBuf)>,
+    icon_backfill_attempted: Mutex<HashSet<String>>,
     shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -82,8 +83,29 @@ fn main() -> Result<()> {
         ignored_privacy_count: AtomicU64::new(0),
         link_tx,
         ocr_tx,
+        icon_backfill_attempted: Mutex::new(HashSet::new()),
         shutdown_notify: Arc::clone(&shutdown_notify),
     });
+
+    // 启动时为历史记录补齐缺失或低分辨率（旧 48px）的应用图标缓存
+    let backfill_jobs: Vec<(String, PathBuf)> = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.distinct_app_ids().ok().map(|ids| {
+                ids.into_iter()
+                    .map(|id| {
+                        let p = s.app_icon_path_for(&id);
+                        (id, p)
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    for (app_id, dest_path) in backfill_jobs {
+        let _ = extract_app_icon_and_color(&app_id, None, &dest_path);
+    }
 
     let running = Arc::new(AtomicBool::new(true));
 
@@ -270,9 +292,13 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
                             .lock()
                             .ok()
                             .map(|s| s.app_icon_path_for(&app_id));
-                        let extracted = dest_path
-                            .and_then(|p| extract_app_icon_and_color(&app_id, &p));
-                        icon_color_cache.insert(app_id, extracted);
+                        let extracted = dest_path.as_ref().and_then(|p| {
+                            extract_app_icon_and_color(&app_id, payload.source_app.pid, p)
+                        });
+                        // 仅当磁盘上成功生成图标 PNG 时才写入内存缓存，避免短暂查找失败被永久锁死
+                        if dest_path.as_ref().is_some_and(|p| p.exists()) {
+                            icon_color_cache.insert(app_id, extracted);
+                        }
                         extracted
                     };
                     if let Some(rgb) = cached_color {
@@ -550,17 +576,61 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
             }
         }
         IpcRequest::Shutdown => IpcResponse::Ok,
-        IpcRequest::QueryClips(q) => match state.store.lock() {
-            Ok(store) => match store.query_clips(&q) {
-                Ok(res) => IpcResponse::Clips(res),
-                Err(e) => IpcResponse::Error {
-                    message: e.to_string(),
+        IpcRequest::QueryClips(q) => {
+            let query_out = match state.store.lock() {
+                Ok(store) => match store.query_clips(&q) {
+                    Ok(res) => {
+                        let missing: Vec<(String, PathBuf)> = res
+                            .items
+                            .iter()
+                            .filter(|it| {
+                                it.source_app_icon.is_none()
+                                    && !it.source_app_id.is_empty()
+                                    && it.source_app_id != "unknown"
+                            })
+                            .map(|it| (it.source_app_id.clone(), store.app_icon_path_for(&it.source_app_id)))
+                            .collect();
+                        Ok((res, missing))
+                    }
+                    Err(e) => Err(e.to_string()),
                 },
-            },
-            Err(e) => IpcResponse::Error {
-                message: e.to_string(),
-            },
-        },
+                Err(e) => Err(e.to_string()),
+            };
+            match query_out {
+                Ok((mut res, missing)) => {
+                    if !missing.is_empty() {
+                        let mut resolved: HashMap<String, String> = HashMap::new();
+                        for (app_id, dest_path) in missing {
+                            if resolved.contains_key(&app_id) {
+                                continue;
+                            }
+                            let should_try = state
+                                .icon_backfill_attempted
+                                .lock()
+                                .map(|mut set| set.insert(app_id.clone()))
+                                .unwrap_or(false);
+                            if should_try {
+                                let _ = extract_app_icon_and_color(&app_id, None, &dest_path);
+                            }
+                            if dest_path.exists() {
+                                resolved.insert(app_id, dest_path.to_string_lossy().to_string());
+                            }
+                        }
+                        if !resolved.is_empty() {
+                            for item in &mut res.items {
+                                if item.source_app_icon.is_none()
+                                    && let Some(path) = resolved.get(&item.source_app_id)
+                                {
+                                    item.source_app_icon = Some(path.clone());
+                                }
+                            }
+                        }
+                    }
+                    IpcResponse::Clips(res)
+                }
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
         IpcRequest::GetClipContent { id } => match state.store.lock() {
             Ok(store) => match store.get_clip_content(id) {
                 Ok(content) => IpcResponse::ClipContent { content },

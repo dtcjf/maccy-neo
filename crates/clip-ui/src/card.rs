@@ -49,10 +49,26 @@ pub fn render_clip_card(
     cx: &mut Context<DrawerView>,
 ) -> AnyElement {
     let header_bg = rgb(item.accent_color);
-    let header_fg = if is_light_rgb(item.accent_color) {
+    let header_is_light = is_light_rgb(item.accent_color);
+    let header_fg = if header_is_light {
         rgb(0x0F172A)
     } else {
         rgb(0xFFFFFF)
+    };
+    let header_sub_fg = if header_is_light {
+        rgba(0x0F172AB8)
+    } else {
+        rgba(0xFFFFFFCC)
+    };
+    let fallback_badge_bg = if header_is_light {
+        rgba(0x0F172A1A)
+    } else {
+        rgba(0xFFFFFF26)
+    };
+    let fallback_badge_border = if header_is_light {
+        rgba(0x0F172A2E)
+    } else {
+        rgba(0xFFFFFF40)
     };
     let is_pinned = !item.pinboard_ids.is_empty();
     let rel_time = format_relative_time(item.updated_at_ms);
@@ -65,7 +81,8 @@ pub fn render_clip_card(
     let footer_meta = build_footer_meta(item);
     let body = render_card_body(item, theme);
 
-    let border_col = if multi_order.is_some() {
+    let is_highlighted = multi_order.is_some() || selected;
+    let frame_border_col = if multi_order.is_some() {
         rgb(0x8B5CF6)
     } else if selected {
         theme.card_selected_border
@@ -75,6 +92,7 @@ pub fn render_clip_card(
 
     let card_id = ("clip-card", item.id as usize);
     let app_icon_path = item.source_app_icon.clone();
+    let app_monogram = app_fallback_monogram(&item.source_app_name);
     let alias_text = item.title_alias.clone();
     let drag_label = if drag_clip_ids.len() > 1 {
         format!("拖动 {} 张卡片 → 投入看板或队列", drag_clip_ids.len())
@@ -87,18 +105,183 @@ pub fn render_clip_card(
         label: drag_label,
     };
 
-    div()
+    // 内层卡片内容恒定为 260×220、圆角 10px：
+    // Header 与 Footer 分别设置 rounded_t(10px) / rounded_b(10px) 且使用不透明底色，
+    // 彻底消除 GPUI 矩形 overflow_hidden 导致的四角漏出与抗锯齿深色缝隙。
+    let card_inner = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        // Header bar（Paste 风格：左侧双行展示应用名 + 相对时间，右侧醒目展示 36×36 原生应用图标）
+        .child(
+            div()
+                .flex_none()
+                .h(px(52.0))
+                .rounded_t(px(10.0))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .bg(header_bg)
+                .text_color(header_fg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .line_height(px(17.0))
+                                        .truncate()
+                                        .child(SharedString::from(item.source_app_name.clone())),
+                                )
+                                .when(is_pinned, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.0))
+                                            .child("★"),
+                                    )
+                                })
+                                .when_some(multi_order, |el, ord| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(0x8B5CF6))
+                                            .text_color(rgb(0xFFFFFF))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child(SharedString::from(format!("#{ord}"))),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(header_sub_fg)
+                                .truncate()
+                                .child(SharedString::from(rel_time)),
+                        ),
+                )
+                .child(if let Some(icon_path) = app_icon_path {
+                    img(PathBuf::from(icon_path))
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(8.0))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    // 兜底毛玻璃首字母徽章：即使来源为无 Bundle ID 进程或跨平台环境，卡片也始终有清晰应用图标
+                    div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(8.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(fallback_badge_bg)
+                        .border_1()
+                        .border_color(fallback_badge_border)
+                        .text_size(px(15.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(header_fg)
+                        .child(SharedString::from(app_monogram))
+                        .into_any_element()
+                }),
+        )
+        // Optional custom alias ribbon
+        .when_some(alias_text, |el, alias| {
+            el.child(
+                div()
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .bg(theme.card_alias_solid)
+                    .border_b_1()
+                    .border_color(theme.divider)
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_text)
+                    .truncate()
+                    .child(SharedString::from(alias)),
+            )
+        })
+        // Body
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(theme.card_bg)
+                .p(px(10.0))
+                .child(body),
+        )
+        // Footer（与外层边框同心的底部 10px 圆角 + 不透明底色）
+        .child(
+            div()
+                .flex_none()
+                .h(px(30.0))
+                .rounded_b(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .bg(theme.card_footer_solid)
+                .border_t_1()
+                .border_color(theme.divider)
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(footer_meta))
+                .when_some(shortcut_label, |el, label| {
+                    el.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if selected {
+                                theme.accent
+                            } else {
+                                theme.pill_bg
+                            })
+                            .text_color(if selected {
+                                rgb(0xFFFFFF)
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(SharedString::from(label)),
+                    )
+                }),
+        );
+
+    // 外层同心圆角边框壳：
+    // - 选中 / 多选：264×224、圆角 12px、2px 实色边框（内圆角 10px）
+    // - 未选中：外留 1px 透明间距 + 262×222、圆角 11px、1px 细边框（内圆角同样为 10px，切换选中零抖动）
+    let mut outer = div()
         .id(card_id)
         .flex_none()
         .w(px(CARD_WIDTH))
         .h(px(CARD_HEIGHT))
-        .flex()
-        .flex_col()
-        .rounded(px(12.0))
-        .overflow_hidden()
-        .bg(theme.card_bg)
-        .border_2()
-        .border_color(border_col)
         .cursor_pointer()
         .on_drag(drag_payload, move |drag, _, _, cx| {
             let label = drag.label.clone();
@@ -127,124 +310,26 @@ pub fn render_clip_card(
             cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
                 view.open_context_menu(idx, ev.position, window, cx);
             }),
-        )
-        // Header bar (Paste signature app-tinted header + real OS app icon)
-        .child(
+        );
+
+    if is_highlighted {
+        outer = outer
+            .rounded(px(12.0))
+            .p(px(2.0))
+            .bg(frame_border_col)
+            .child(card_inner);
+    } else {
+        outer = outer.p(px(1.0)).child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .px(px(11.0))
-                .py(px(7.5))
-                .bg(header_bg)
-                .text_color(header_fg)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .overflow_hidden()
-                        .when_some(app_icon_path, |el, icon_path| {
-                            el.child(
-                                img(PathBuf::from(icon_path))
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded(px(4.0))
-                                    .flex_none()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(SharedString::from(item.source_app_name.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .when_some(multi_order, |el, ord| {
-                            el.child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(0.5))
-                                    .rounded(px(999.0))
-                                    .bg(rgb(0x8B5CF6))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(SharedString::from(format!("#{ord}"))),
-                            )
-                        })
-                        .when(is_pinned, |el| el.child("★"))
-                        .child(SharedString::from(rel_time)),
-                ),
-        )
-        // Optional custom alias ribbon
-        .when_some(alias_text, |el, alias| {
-            el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(3.5))
-                    .bg(theme.accent_soft)
-                    .border_b_1()
-                    .border_color(theme.divider)
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.accent_text)
-                    .truncate()
-                    .child(SharedString::from(alias)),
-            )
-        })
-        // Body
-        .child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .p(px(10.0))
-                .child(body),
-        )
-        // Footer
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(6.0))
-                .bg(theme.card_footer_bg)
-                .border_t_1()
-                .border_color(theme.divider)
-                .text_size(px(11.0))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(footer_meta))
-                .when_some(shortcut_label, |el, label| {
-                    el.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(if selected {
-                                theme.accent
-                            } else {
-                                theme.pill_bg
-                            })
-                            .text_color(if selected {
-                                rgb(0xFFFFFF)
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(SharedString::from(label)),
-                    )
-                }),
-        )
-        .into_any_element()
+                .size_full()
+                .rounded(px(11.0))
+                .p(px(1.0))
+                .bg(frame_border_col)
+                .child(card_inner),
+        );
+    }
+
+    outer.into_any_element()
 }
 
 fn render_card_body(item: &ClipItem, theme: &ThemePalette) -> AnyElement {
@@ -298,6 +383,7 @@ fn render_card_body(item: &ClipItem, theme: &ThemePalette) -> AnyElement {
                         img(PathBuf::from(thumb))
                             .max_w_full()
                             .max_h_full()
+                            .rounded(px(6.0))
                             .object_fit(ObjectFit::Contain),
                     )
                     .into_any_element()
@@ -515,7 +601,11 @@ pub fn is_light_rgb(rgb_val: u32) -> bool {
     (0.299 * r + 0.587 * g + 0.114 * b) > 165.0
 }
 
-#[allow(dead_code)]
-fn _unused_rgba_ref() -> gpui::Rgba {
-    rgba(0x00000000)
+fn app_fallback_monogram(app_name: &str) -> String {
+    app_name
+        .trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "⌘".to_string())
 }

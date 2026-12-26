@@ -2,6 +2,7 @@ use crate::card::{format_byte_size, format_relative_time, is_light_rgb};
 use crate::drawer::DrawerView;
 use crate::syntax::highlight_code;
 use crate::theme::ThemePalette;
+use crate::window_ctrl;
 use clip_core::{ClipContent, ClipItem, ClipKind, ThemeMode, rgb_to_hsl};
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use gpui::{
@@ -205,38 +206,52 @@ impl QuickLookView {
         .detach();
     }
 
-    fn close_self(&mut self, _: &CloseQuickLook, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_self(&mut self, _: &CloseQuickLook, window: &mut Window, cx: &mut Context<Self>) {
+        // 先直接在当前窗口上下文执行隐藏与移除，再通过 cx.defer 通知 Drawer 清理句柄并恢复焦点，
+        // 避免在 QuickLook 窗口借出期间反向 update 自身导致静默失败。
+        window_ctrl::hide_window_native(window);
+        window.remove_window();
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.close_quick_look(true, Some(drawer_win), cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.close_quick_look(true, Some(drawer_win), cx);
+            });
         });
     }
 
     fn prev_card(&mut self, _: &QuickLookPrev, _window: &mut Window, cx: &mut Context<Self>) {
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.step_selection(-1, drawer_win, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.step_selection(-1, drawer_win, cx);
+            });
         });
     }
 
     fn next_card(&mut self, _: &QuickLookNext, _window: &mut Window, cx: &mut Context<Self>) {
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.step_selection(1, drawer_win, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.step_selection(1, drawer_win, cx);
+            });
         });
     }
 
     fn paste_now(&mut self, plain_text: bool, cx: &mut Context<Self>) {
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.paste_selected(plain_text, drawer_win, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.paste_selected(plain_text, drawer_win, cx);
+            });
         });
     }
 
     fn copy_only(&mut self, cx: &mut Context<Self>) {
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.copy_selected_only(false, drawer_win, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.copy_selected_only(false, drawer_win, cx);
+            });
         });
     }
 
@@ -245,17 +260,21 @@ impl QuickLookView {
             return;
         }
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, drawer_win, cx| {
-            view.close_quick_look(false, None, cx);
-            view.open_edit_clip_window(drawer_win, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, drawer_win, cx| {
+                view.close_quick_look(false, None, cx);
+                view.open_edit_clip_window(drawer_win, cx);
+            });
         });
     }
 
     fn copy_or_run_ocr(&mut self, cx: &mut Context<Self>) {
         let clip_id = self.item.id;
         let drawer = self.drawer_handle;
-        let _ = drawer.update(cx, |view, _, cx| {
-            view.extract_ocr_for_clip(clip_id, cx);
+        cx.defer(move |cx| {
+            let _ = drawer.update(cx, |view, _, cx| {
+                view.extract_ocr_for_clip(clip_id, cx);
+            });
         });
     }
 
@@ -745,6 +764,7 @@ impl Render for QuickLookView {
             // Top bar
             .child(
                 div()
+                    .rounded_t(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -762,19 +782,34 @@ impl Render for QuickLookView {
                             .overflow_hidden()
                             .child(if let Some(icon_path) = app_icon {
                                 img(PathBuf::from(icon_path))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(5.0))
                                     .flex_none()
                                     .object_fit(ObjectFit::Contain)
                                     .into_any_element()
                             } else {
                                 div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(999.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
                                     .bg(rgb(self.item.accent_color))
                                     .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(SharedString::from(
+                                        self.item
+                                            .source_app_name
+                                            .trim()
+                                            .chars()
+                                            .find(|c| c.is_alphanumeric())
+                                            .map(|c| c.to_uppercase().collect::<String>())
+                                            .unwrap_or_else(|| "⌘".to_string()),
+                                    ))
                                     .into_any_element()
                             })
                             .child(
@@ -924,6 +959,7 @@ impl Render for QuickLookView {
             // Footer hint
             .child(
                 div()
+                    .rounded_b(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
