@@ -111,6 +111,7 @@ fn main() -> Result<()> {
                 let cfg = initial_config.clone();
                 let th_for_drawer = tray_hotkey.clone();
                 move |window, cx| {
+                    window_ctrl::configure_overlay_window(window);
                     if let Some(frames) = smoke_frames {
                         schedule_smoke_exit(window, frames);
                     }
@@ -201,6 +202,7 @@ fn main() -> Result<()> {
                                         visible_poll.set(true);
                                         let _ = handle.update(cx, |view, window, cx| {
                                             let dock = view.config().dock_position;
+                                            window_ctrl::configure_overlay_window(window);
                                             window_ctrl::reposition_drawer_to_cursor_screen(
                                                 window,
                                                 DRAWER_HEIGHT,

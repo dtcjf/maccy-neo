@@ -112,7 +112,9 @@ impl QuickLookView {
                         .unwrap_or(false);
                     if !ql_active && !drawer_active {
                         let _ = drawer_for_blur.update(cx, |drawer, drawer_win, cx| {
-                            if !drawer.has_active_child_window(cx) {
+                            if !drawer.has_active_child_window(cx)
+                                && !drawer.should_keep_open_on_blur()
+                            {
                                 drawer.hide_drawer(false, drawer_win, cx);
                             }
                         });

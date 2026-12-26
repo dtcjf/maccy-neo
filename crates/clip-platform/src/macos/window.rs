@@ -1,6 +1,9 @@
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSView, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSScreen, NSStatusWindowLevel, NSView, NSWindow, NSWindowSharingType,
+    NSWorkspace,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::ffi::c_void;
 
@@ -210,9 +213,122 @@ pub fn hide_app_deferred() {
     });
 }
 
+/// Configures a GPUI `PopUp` overlay `NSWindow`/`NSPanel` so it stays visible above normal
+/// windows, Dock, and full-screen apps while remaining 100% capturable by macOS & third-party
+/// screenshot / screen-recording tools:
+/// - `level = NSStatusWindowLevel` (25): above Dock (20) & Menu Bar (24), below screenshot overlays
+///   (avoids `NSPopUpWindowLevel` = 101 being skipped by `OnScreenBelowWindow` capture tools).
+/// - `hidesOnDeactivate = false`: prevents `NSPanel` from vanishing at t=0ms when a screenshot tool
+///   activates (and keeps floating Paste Stack HUD visible across apps).
+/// - `sharingType = ReadOnly`: guarantees screen capture & recording access.
+///
+/// Deferred onto the GCD main queue to run after GPUI's window setup without re-entering `App`.
+///
+/// # Safety
+/// `ns_view` must be a valid pointer to an `NSView` on the main thread.
+pub unsafe fn configure_overlay_window(ns_view: *mut c_void) {
+    if MainThreadMarker::new().is_none() || ns_view.is_null() {
+        return;
+    }
+    let view = unsafe { &*(ns_view as *const NSView) };
+    let Some(win) = view.window() else {
+        return;
+    };
+    let win_ptr = Retained::into_raw(win) as usize;
+    dispatch_main_async(move || {
+        if let Some(win) = unsafe { Retained::<NSWindow>::from_raw(win_ptr as *mut NSWindow) } {
+            win.setHidesOnDeactivate(false);
+            win.setLevel(NSStatusWindowLevel);
+            win.setSharingType(NSWindowSharingType::ReadOnly);
+        }
+    });
+}
+
+/// Returns `true` when the drawer should NOT auto-hide on focus loss — specifically when macOS
+/// native screenshot UI (`⌘⇧4`/`⌘⇧5`), a third-party screenshot/recording app, or our own process
+/// is currently frontmost.
+pub fn should_preserve_overlay_on_deactivate() -> bool {
+    let ws = NSWorkspace::sharedWorkspace();
+    let Some(app) = ws.frontmostApplication() else {
+        return true;
+    };
+    if app.processIdentifier() == std::process::id() as i32 {
+        return true;
+    }
+    let bundle_id = app
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let app_name = app
+        .localizedName()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    is_screenshot_or_recorder_app(&bundle_id, &app_name)
+}
+
+fn is_screenshot_or_recorder_app(bundle_id: &str, app_name: &str) -> bool {
+    let bid = bundle_id.to_ascii_lowercase();
+    let name = app_name.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "screencapture",
+        "screenshot",
+        "snipaste",
+        "cleanshot",
+        "shottr",
+        "pixpin",
+        "xnip",
+        "ishot",
+        "longshot",
+        "picsee",
+        "flameshot",
+        "screenstudio",
+        "monosnap",
+        "skitch",
+        "lightshot",
+        "obs-studio",
+        "obsproject",
+        "quicktime",
+        "screenrecorder",
+        "com.wulkano.kap",
+    ];
+    PATTERNS
+        .iter()
+        .any(|pat| bid.contains(pat) || name.contains(pat))
+}
+
 fn frames_close(a: NSRect, b: NSRect) -> bool {
     (a.origin.x - b.origin.x).abs() < 0.5
         && (a.origin.y - b.origin.y).abs() < 0.5
         && (a.size.width - b.size.width).abs() < 0.5
         && (a.size.height - b.size.height).abs() < 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_screenshot_and_recording_apps() {
+        assert!(is_screenshot_or_recorder_app(
+            "com.apple.screencaptureui",
+            "Screenshot"
+        ));
+        assert!(is_screenshot_or_recorder_app(
+            "com.liule.Snipaste",
+            "Snipaste"
+        ));
+        assert!(is_screenshot_or_recorder_app(
+            "pl.maketheweb.cleanshotx",
+            "CleanShot X"
+        ));
+        assert!(is_screenshot_or_recorder_app("com.pixpin.app", "PixPin"));
+        assert!(!is_screenshot_or_recorder_app(
+            "com.apple.Safari",
+            "Safari"
+        ));
+        assert!(!is_screenshot_or_recorder_app(
+            "com.apple.finder",
+            "Finder"
+        ));
+    }
 }

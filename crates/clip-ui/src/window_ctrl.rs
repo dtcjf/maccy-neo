@@ -187,3 +187,32 @@ pub fn hide_app_native(cx: &mut App) {
         cx.hide();
     }
 }
+
+pub fn configure_overlay_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            unsafe {
+                clip_platform::macos::configure_overlay_window(appkit.ns_view.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+    }
+}
+
+pub fn should_preserve_overlay_on_deactivate() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        clip_platform::macos::should_preserve_overlay_on_deactivate()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}

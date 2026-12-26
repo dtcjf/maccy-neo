@@ -61,6 +61,7 @@ actions!(
         TransformUp,
         TransformDown,
         PushSelectedToStack,
+        ToggleKeepOpen,
         OpenSettingsAction,
         NextPinboard,
         PrevPinboard,
@@ -130,6 +131,7 @@ pub struct DrawerView {
     tray_hotkey: Option<Rc<RefCell<TrayAndHotkey>>>,
 
     drawer_visible: Rc<Cell<bool>>,
+    keep_open: bool,
     smoke_mode: bool,
     self_handle: Option<WindowHandle<DrawerView>>,
     quick_look_window: Option<WindowHandle<QuickLookView>>,
@@ -205,6 +207,10 @@ impl DrawerView {
             KeyBinding::new("cmd-e", EditSelected, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-e", EditSelected, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-l", ToggleKeepOpen, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("alt-l", ToggleKeepOpen, Some("Drawer")),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-,", OpenSettingsAction, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
@@ -390,7 +396,7 @@ impl DrawerView {
                     }
                     let _ = drawer_win_handle.update(cx, |_, drawer_win, cx| {
                         let _ = this.update(cx, |view, cx| {
-                            if view.drawer_visible.get() {
+                            if view.drawer_visible.get() && !view.should_keep_open_on_blur() {
                                 view.hide_drawer(false, drawer_win, cx);
                             }
                         });
@@ -416,6 +422,7 @@ impl DrawerView {
             tokio_handle,
             tray_hotkey,
             drawer_visible,
+            keep_open: false,
             smoke_mode,
             self_handle: None,
             quick_look_window: None,
@@ -463,6 +470,29 @@ impl DrawerView {
     pub fn set_stack_state(&mut self, state: StackState, cx: &mut Context<Self>) {
         self.stack_state = state;
         cx.notify();
+    }
+
+    pub fn should_keep_open_on_blur(&self) -> bool {
+        self.keep_open || window_ctrl::should_preserve_overlay_on_deactivate()
+    }
+
+    pub fn toggle_keep_open(&mut self, cx: &mut Context<Self>) {
+        self.keep_open = !self.keep_open;
+        self.status_toast = Some(if self.keep_open {
+            "已固定抽屉（失焦不自动隐藏，方便截图或对照；按 ⌘L 取消）".into()
+        } else {
+            "已恢复失焦自动收起抽屉".into()
+        });
+        cx.notify();
+    }
+
+    fn toggle_keep_open_action(
+        &mut self,
+        _: &ToggleKeepOpen,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_keep_open(cx);
     }
 
     pub fn has_active_child_window(&self, cx: &mut App) -> bool {
@@ -1522,6 +1552,7 @@ impl DrawerView {
         let theme_mode = self.config.theme;
         let rt = self.tokio_handle.clone();
         let opening = cx.open_window(options, move |win, cx| {
+            window_ctrl::configure_overlay_window(win);
             cx.new(|cx| StackPanelView::new(state, theme_mode, rt, drawer_handle, win, cx))
         });
 
@@ -1928,6 +1959,7 @@ impl DrawerView {
         let tokio_handle = self.tokio_handle.clone();
         let theme_mode = self.config.theme;
         let opening = cx.open_window(options, move |edit_win, cx| {
+            window_ctrl::configure_overlay_window(edit_win);
             cx.new(|cx| {
                 EditClipView::new(item, theme_mode, tokio_handle, drawer_handle, edit_win, cx)
             })
@@ -2010,6 +2042,7 @@ impl DrawerView {
         let cfg = self.config.clone();
         let rt = self.tokio_handle.clone();
         let opening = cx.open_window(options, move |win, cx| {
+            window_ctrl::configure_overlay_window(win);
             cx.new(|cx| SettingsView::new(cfg, rt, drawer_handle, win, cx))
         });
 
@@ -2271,6 +2304,7 @@ impl DrawerView {
         let tokio_handle = self.tokio_handle.clone();
         let theme_mode = self.config.theme;
         let opening = cx.open_window(options, move |ql_window, cx| {
+            window_ctrl::configure_overlay_window(ql_window);
             cx.new(|cx| {
                 QuickLookView::new(item, theme_mode, tokio_handle, drawer_handle, ql_window, cx)
             })
@@ -3347,6 +3381,7 @@ impl Render for DrawerView {
             .on_action(cx.listener(Self::edit_selected_action))
             .on_action(cx.listener(Self::open_transform_palette_action))
             .on_action(cx.listener(Self::push_selected_to_stack_action))
+            .on_action(cx.listener(Self::toggle_keep_open_action))
             .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::next_pinboard))
             .on_action(cx.listener(Self::prev_pinboard))
@@ -3559,6 +3594,34 @@ impl Render for DrawerView {
                                         }),
                                     )
                                     .child(SharedString::from(stack_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-keep-open")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .bg(if self.keep_open {
+                                        rgb(0xF59E0B)
+                                    } else {
+                                        theme.pill_bg
+                                    })
+                                    .text_color(if self.keep_open {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| v.toggle_keep_open(cx)),
+                                    )
+                                    .child(if self.keep_open {
+                                        "📌 已固定"
+                                    } else {
+                                        "📌 固定"
+                                    }),
                             )
                             .child(
                                 div()
