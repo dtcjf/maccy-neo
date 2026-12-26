@@ -1,7 +1,7 @@
 # Maccy-Neo 技术架构与跨平台设计文档
 
-- **核心选型**：纯 **Rust** 后台守护进程（`clipd`）+ **GPUI**（Zed 开源 GPU 原生 UI 框架，Apache-2.0）+ **CLI**（`clip-cli`）
-- **目标平台**：macOS（Apple Silicon & Intel）、Windows 10/11（x64 & ARM64）、Linux（X11 & Wayland，x64 & ARM64）
+- **核心选型**：纯 **Rust** 后台守护进程（`clipd`）+ **GPUI 0.3**（Zed 开源 GPU 原生 UI 框架，Apache-2.0）+ **CLI / MCP Server**（`clip-cli`）
+- **目标平台**：macOS（Apple Silicon & Intel，已完整实现原生层）、Windows 10/11（x64 & ARM64）、Linux（X11 & Wayland，x64 & ARM64）
 
 ---
 
@@ -15,65 +15,60 @@
 | **Tauri v2** | 隐藏常驻 80–200 MB；销毁则冷启慢 | 8–15 MB | 销毁重开 150–400 ms | 强 | MIT / Apache-2.0 | **不首选**：WebView 面临“常驻吃内存”与“销毁唤起慢”的两难 |
 | **Qt 6 (C++/QML)** | 40–65 MB | 25–45 MB | < 25 ms | 强 | LGPLv3 | 备选：包体积偏大，C++ 构建与依赖分发偏重 |
 | **Iced / Slint** | 15–30 MB | 6–12 MB | < 20 ms | 中等 | MIT / Slint 商用受限 | 备选：Slint 许可对商业生态不够友好；Iced 富文本/卡片排版生态较弱 |
-| **Rust + GPUI（已选定）** | **守护 10–20 MB；展开 UI 30–65 MB** | **8–15 MB** | **< 15 ms** | **极强（原生 Metal / DX11 / Vulkan）** | **Apache-2.0** | **选定**：一套纯 Rust 代码实现 120fps Paste 级视觉卡片与极低内存占用 |
+| **Rust + GPUI（已选定）** | **实测守护 `clipd` 12–19 MB** | **`clip-ui` 12 MB / `clipd` 8.4 MB** | **< 15 ms** | **极强（原生 Metal / DX11 / Vulkan）** | **Apache-2.0** | **选定**：纯 Rust 原生 GPU 渲染，兼顾视觉美学与极低占用 |
 
-### 1.2 GPUI 选型的核心优势与前置风控
+### 1.2 GPUI 工程实践要点
 
-- **优势**：
-  - 原生直调系统 GPU（macOS Metal、Windows DirectX 11、Linux Vulkan），无浏览器引擎、无 GC 停顿。
-  - 为 Zed 代码编辑器打造，天然擅长**高帧率虚拟列表/横向流、代码语法高亮、复杂排版与极速键盘事件响应**，极度契合 Paste 风格卡片流。
-  - 已独立开源（`zed-industries/gpui`，Apache-2.0），社区已有 `gpui-component` 等高质量组件库可供借鉴或复用。
-- **前置风控（Phase 0 必验）**：
-  - GPUI 绕过操作系统原生文本控件，需在 **Phase 0 PoC** 阶段实测 **Windows（微软拼音/搜狗）与 Linux（Fcitx5/IBus）下的中文 IME 预编辑与候选框定位**。
-  - 需封装各平台的**无焦点悬浮抽屉窗口属性**与**系统托盘/全局快捷键**桥接层。
+- **原生 GPU 渲染**：macOS 走 Metal（开启 `gpui_platform/runtime_shaders` 无需安装完整 Xcode 即可编译），Windows 走 DX11，Linux 走 Vulkan。
+- **中文 IME 支持**：自研单行 `SearchInput` 与多行 `EditClipView` 均完整实现 GPUI `EntityInputHandler`（预编辑 marked text、选区与候选框坐标回传），已验证 macOS 中文拼音输入法选词与 `Enter` 确认无冲突。
+- **零依赖代码语法高亮**：基于 GPUI `StyledText` + 高亮区间 (`HighlightStyle`) 实现轻量化多语言分词高亮（Rust/JS/TS/Python/SQL/JSON/Shell/YAML/Go/C/HTML），无 `tree-sitter` C 编译与体积开销。
 
 ---
 
-## 2. 系统总体架构（Daemon + Thin UI + CLI 分离）
+## 2. 系统总体架构（Daemon + Thin UI + CLI/MCP 分离）
 
-采用 **后台守护进程与前端视图解耦** 架构：核心采集、隐私过滤、去重存储、全文检索、OCR 与同步全部由无 GUI 依赖的纯 Rust 守护进程 `clipd` 负责，确保极低常驻内存与 7×24 小时零丢数据。
+采用 **后台守护进程与前端视图解耦** 架构：核心采集、隐私过滤、去重存储、全文检索、链接标题抓取、离线 OCR 与 Paste Stack 状态机全部由无 GUI 依赖的纯 Rust 守护进程 `clipd` 负责，确保极低常驻内存与 7×24 小时零丢数据。
 
 ```mermaid
 flowchart TD
     subgraph OS["平台抽象层 (crates/clip-platform)"]
-        Watch["剪贴板监听<br/>macOS NSPasteboard / Win WM_CLIPBOARDUPDATE<br/>Linux XFixes & Wayland ext-data-control"]
-        Paste["焦点恢复与自动回贴<br/>CGEvent / SendInput / XTest & Wayland"]
-        Window["无焦点底部抽屉与全屏置顶<br/>NSPanel / WS_EX_NOACTIVATE / layer-shell"]
-        OCR["原生零体积 OCR<br/>Apple Vision / WinRT OCR / Linux 可选插件"]
+        Watch["剪贴板监听<br/>macOS NSPasteboard + CFRunLoop / 跨平台 arboard"]
+        Paste["焦点恢复与多格式无损回贴<br/>file-url / RTF / HTML / Image + CGEvent"]
+        Window["浮层窗口与多屏适配<br/>NSStatusWindowLevel(25) / GCD 异步调用"]
+        Icon["应用图标与主色提取<br/>NSWorkspace + NSBitmapImageRep"]
+        OCR["原生零体积离线 OCR<br/>Apple Vision VNRecognizeTextRequest"]
     end
 
-    subgraph Daemon["clipd 后台守护进程 (纯 Rust, 常驻 ~10-20MB)"]
+    subgraph Daemon["clipd 后台守护进程 (纯 Rust, 实测 12-19 MB RSS)"]
         Privacy["隐私拦截与黑名单<br/>Concealed/Transient + 密码管理器过滤"]
-        Ingest["异步采集流水线<br/>BLAKE3 去重 -> 语义识别 -> WebP 缩略图 -> 异步 OCR"]
-        Query["混合检索引擎<br/>SQLite FTS5 + 拼音索引 + nucleo SIMD 模糊重排"]
-        Stack["Paste Stack 状态机<br/>FIFO / LIFO 队列与多行拆分"]
-        Transform["文本转换引擎<br/>内置 30+ 动作 + 外部脚本管道"]
-        Sync["E2EE 加密同步引擎<br/>Argon2id + ChaCha20-Poly1305 / WebDAV / S3 / LAN P2P"]
-        IPC["本地低延迟 IPC<br/>Unix Domain Socket / Windows Named Pipe"]
+        Ingest["采集流水线<br/>BLAKE3 去重 -> 语义识别 -> WebP 缩略图 -> 异步标题/OCR"]
+        Query["混合检索引擎<br/>负序 SQLite FTS5 + 拼音索引 + nucleo SIMD 模糊重排"]
+        Stack["Paste Stack 状态机<br/>FIFO / LIFO 队列与 Split Copy"]
+        GC["定时保留策略与 CAS 垃圾回收<br/>免疫置顶卡片"]
+        IPC["IPC v4 服务端<br/>Unix Domain Socket / Named Pipe + 协议握手"]
     end
 
     subgraph Store["本地持久化层 (crates/clip-store)"]
-        DB["SQLite 3 (WAL 模式)<br/>卡片元数据 / 文本 / FTS5 / Pinboards / 规则"]
-        CAS["内容寻址存储 (CAS Blob Store)<br/>原图 / 大富文本 (zstd) / WebP 缩略图"]
+        DB["SQLite 3 (WAL 模式)<br/>clips / pinboards / pinboard_items / clips_fts"]
+        CAS["内容寻址存储 (CAS)<br/>zstd 压缩大对象 / WebP 缩略图 / 应用图标缓存"]
     end
 
-    subgraph Clients["客户端层"]
-        UI["clip-ui (GPUI 120fps 视觉卡片抽屉)<br/>顶部搜索 & Pinboards + 底部横向虚拟卡片流 + 系统托盘"]
-        CLI["clip-cli (命令行工具)<br/>Shell / Neovim / tmux 集成"]
+    subgraph Clients["客户端与生态层"]
+        UI["clip-ui (GPUI 0.3 视觉卡片抽屉)<br/>抽屉 / Quick Look / 编辑器 / 设置 / Stack HUD / 转换面板"]
+        CLI["clip-cli (CLI & 只读 MCP Server)<br/>Shell 集成 + stdio JSON-RPC 2.0 接入 AI 工具"]
     end
 
     Watch --> Privacy
     Privacy --> Ingest
+    Ingest --> Icon
     Ingest --> OCR
     Ingest --> DB
     Ingest --> CAS
     DB <--> Query
-    DB <--> Sync
-    CAS <--> Sync
+    GC --> DB
+    GC --> CAS
     Query <--> IPC
     Stack <--> IPC
-    Transform <--> IPC
-    Ingest --> IPC
     IPC <--> UI
     IPC <--> CLI
     UI --> Window
@@ -82,100 +77,106 @@ flowchart TD
 
 ---
 
-## 3. Cargo Workspace 工程目录规划
+## 3. Cargo Workspace 实际目录结构
 
 ```text
 maccy-neo/
-├── Cargo.toml                  # Rust Workspace 根配置
+├── Cargo.toml                  # Rust Workspace 根配置（Edition 2024）
+├── rust-toolchain.toml         # 锁定 Rust 1.101.0
 ├── docs/                       # 调研、PRD 与架构设计文档
-├── crates/
-│   ├── clip-core/              # 领域模型、内容语义识别、BLAKE3 哈希、文本转换管道、Paste Stack
-│   ├── clip-store/             # SQLite WAL + FTS5 + 拼音索引 + CAS Blob 存储 + 缩略图压缩
-│   ├── clip-platform/          # 三端 OS 底层适配（剪贴板监听、回贴、热键、前台 App、原生 OCR）
-│   │   ├── src/macos/          # objc2 / Cocoa / NSPasteboard / NSPanel / CGEvent / Vision
-│   │   ├── src/windows/        # windows-rs / Win32 Clipboard / SendInput / WinRT OCR
-│   │   └── src/linux/          # x11rb (XFixes/XTest) + wayland-client (ext-data-control)
-│   ├── clip-ipc/               # 守护进程与 UI/CLI 间的轻量化二进制协议（rkyv / bincode + UDS/NamedPipe）
-│   ├── clip-sync/              # P2: E2EE 加密同步抽象（WebDAV / S3 / Folder / mDNS LAN P2P）
-│   ├── clipd/                  # 独立后台守护进程可执行文件
-│   ├── clip-ui/                # GPUI 主应用（Paste 风格横向卡片流、Pinboards、Quick Look、托盘）
-│   └── clip-cli/               # 命令行客户端工具
-└── packaging/                  # 三端打包脚本（macOS DMG / Windows MSI / Linux AppImage & Flatpak）
+└── crates/
+    ├── clip-core/              # 领域模型、语义识别 (HEX/RGB/HSL/Code/Link)、BLAKE3 哈希、
+    │                           # 隐私过滤、config.toml 配置、Paste Stack 状态机、20 项文本转换引擎
+    ├── clip-store/             # SQLite WAL + 自动 Schema 迁移 + 负序 FTS5 + 拼音索引 +
+    │                           # nucleo 重排 + CAS zstd Blob / WebP 缩略图 + 保留策略与 GC
+    ├── clip-platform/          # OS 底层适配：
+    │   ├── src/macos/          # clipboard / paste / window / app_icon / launch_agent / ocr
+    │   └── src/fallback.rs     # Windows / Linux 通用基础实现（arboard + 回退适配器）
+    ├── clip-ipc/               # 长度前缀 JSON 帧协议（IPC v4）、协议版本握手、全变体穷举测试
+    ├── clipd/                  # 独立后台守护进程（主线程 CFRunLoop 监听 + 后台 Tokio IPC/OCR/标题抓取/GC）
+    ├── clip-ui/                # GPUI 0.3 主应用：
+    │   └── src/                # main / drawer / card / search_input / quick_look / text_editor /
+    │                           # settings / stack_panel / syntax / theme / tray_hotkey / window_ctrl
+    └── clip-cli/               # CLI 客户端 + 只读 MCP stdio JSON-RPC 2.0 服务端 (mcp.rs)
 ```
 
-> **部署形态优化**：开发与架构上保持 `clipd` 与 `clip-ui` 职责解耦，但在最终分发给普通用户时，可将 `clipd` 内嵌为统一可执行文件的 `--daemon` 子命令（或按需拉起的伴生守护进程），保证单二进制/极简安装包体验。
+---
+
+## 4. 数据存储与毫秒级检索引擎
+
+### 4.1 元数据与大对象分离（SQLite WAL + CAS）
+
+- **SQLite（WAL 模式，自动向后兼容迁移 `migrate_schema`）**：
+  - `clips` 表：`id`、`content_hash`（BLAKE3 唯一键）、`kind`（`text` / `rtf` / `html` / `image` / `files` / `color` / `link` / `code`）、`preview_text`、`text_content`（≤ 64 KB 内联）、`html_content`、`blob_hash`（超长文本 / 原图指向 CAS）、`rtf_blob_hash`（RTF 富文本 CAS 哈希）、`thumb_path`（WebP 缩略图路径）、`ocr_text`、`source_app_id`、`source_app_name`、`accent_color`、`title_alias`、`use_count`、`created_at_ms`、`updated_at_ms`、`fts_seq`、`byte_size`、`meta_json`、`pinyin_full`、`pinyin_initials`。
+  - `pinboards` / `pinboard_items` 表：支持自定义名称、图标、主题色与多对多归档。
+  - `clips_fts`（FTS5 虚拟表）：采用**负 `fts_seq` 作为 `rowid`**（最新记录自然排在 B-tree 最前），索引高达 24,576 字符的完整正文（中文按字切分）、卡片别名、网页标题、图片 OCR 文本、来源应用名与拼音全拼/首字母。
+- **CAS 内容寻址目录**：
+  - `<data_dir>/blobs/<hash[0..2]>/<hash>.zst`（zstd 压缩大文本/RTF/原图）
+  - `<data_dir>/thumbs/<hash[0..2]>/<hash>.webp`（卡片展示缩略图）
+  - `<data_dir>/app_icons/<hash>.png`（48×48 原生提取的应用图标缓存）
+  - 删除单条记录或触发保留策略（每 30 分钟运行一次，永远豁免置顶卡片）时即时回收未引用的 Blob 与缩略图文件。
+
+### 4.2 混合检索流水线（实测 10 万条 P50 0.67 ms / P95 1.10 ms）
+
+1. **结构化解析**：抽取 `type:`（`img`/`code`/`link`/`color`/`file`/`text`/`rtf`）与 `app:` 过滤词，保留自由搜索词。
+2. **FTS5 快速召回**：按负序 `rowid` 快速召回最近的高相关候选集；支持 `offset` 无限分页加载。
+3. **非丢弃式 `nucleo` SIMD 重排**：对 FTS5 命中的候选使用 `nucleo` 计算模糊匹配分并结合时间衰减重排，同时保留所有已由 FTS5/拼音/OCR 命中的结果不误丢。
 
 ---
 
-## 4. 数据存储与检索引擎设计
+## 5. 本地 IPC v4 协议与进程协同
 
-### 4.1 元数据与大对象分离（SQLite + CAS）
-
-避免将数 MB 的高清截图直接塞进 SQLite 导致数据库膨胀和查询退化：
-
-- **SQLite（WAL 模式）**：
-  - `clips` 表：`id`、`content_hash`（BLAKE3 唯一键）、`kind`（text / rtf / html / image / files / color / link / code）、`preview_text`、`text_content`（≤ 64 KB 直接内联）、`blob_hash`（> 64 KB 或原图指向 CAS）、`thumb_hash`（WebP 缩略图）、`ocr_text`、`source_app_id`、`source_app_name`、`accent_color`、`title_alias`（用户备注）、`use_count`、`created_at`、`updated_at`、`byte_size`、`meta_json`（宽高、语言、行数、URL 标题等）。
-  - `pinboards` 表：`id`、`name`、`icon`、`color`、`sort_order`。
-  - `pinboard_items` 表：`pinboard_id`、`clip_id`、`sort_order`、`pinned_at`。
-  - `clips_fts`（FTS5 虚拟表）：索引 `preview_text`、`text_content`、`ocr_text`、`title_alias`、`pinyin_full`、`pinyin_initials`、`source_app_name`。
-- **CAS Blob Store（内容寻址目录）**：
-  - 路径格式：`<data_dir>/blobs/<hash[0..2]>/<hash>.zst`（文本/富文本大对象 zstd 压缩）与 `<data_dir>/thumbs/<hash[0..2]>/<hash>.webp`（卡片展示用缩略图，默认最大边 480px，单张仅 ~10–30 KB）。
-  - 引用计数/定时 GC：删除卡片或触发容量上限清理时，异步回收无引用的 Blob 文件。
-
-### 4.2 毫秒级混合检索流水线
-
-1. **查询解析**：提取结构化过滤词（`type:img`、`app:vscode`、`pin:work`）与自由关键词。
-2. **快速召回**：利用 SQLite 索引与 FTS5（配合轻量中文分词与拼音索引字段）在 < 5 ms 内召回 Top 500 候选集。
-3. **精准重排**：使用 `nucleo`（SIMD 加速模糊匹配器）计算匹配得分，结合时间衰减、置顶加权、历史使用频次排序，流式返回 Top 50 给 GPUI 渲染。
+- **传输层**：Unix Domain Socket（macOS/Linux）与 Windows Named Pipe（`\\.\pipe\maccy-neo`），采用 `4 字节大端长度 + UTF-8 JSON` 帧格式（上限 32 MB）。
+- **协议安全约束**：
+  - `IpcRequest` / `IpcResponse` 使用 `#[serde(tag = "type", rename_all = "snake_case")]`，所有携带 `Option` / `Vec` 的响应变体均采用显式 struct 变体（避免 serde 内部标签无法序列化非 map 类型的问题），并由 `clip-ipc` 单元测试对全部 28 个请求变体与 19 个响应变体执行穷举往返校验。
+  - `IPC_PROTOCOL_VERSION = 4` 通过 `Ping` / `Pong` 握手校验：`clip-ui` 启动时若发现后台运行旧版本 `clipd`（包括 `protocol_version = 0` 的早期进程），自动通过 `IpcRequest::Shutdown`（必要时回退 `SIGTERM`）平滑替换并拉起同目录新版 `clipd`。
 
 ---
 
-## 5. GPUI 横向卡片流性能与内存优化策略
+## 6. macOS AppKit & GPUI 0.3 关键工程实践
 
-Paste 风格卡片流最容易出现的问题是“图片卡片过多导致显存与内存暴涨”。GPUI 层采用以下关键约束：
-
-1. **严格虚拟滚动（Horizontal Virtualized List）**：仅实例化当前视口内可见的 5–8 张卡片及左右各 2 张缓冲卡片，哪怕历史有 10 万条，DOM/元素树节点始终恒定。
-2. **二级缩略图 LRU 纹理缓存**：卡片默认仅加载小尺寸 WebP 缩略图，GPU 纹理缓存设置硬上限（如最多 64 张）；仅当用户按 `Space` 打开 Quick Look 时按需异步解码原图，关闭预览立即释放。
-3. **窗口隐藏自动内存瘦身**：当卡片抽屉隐藏超过 N 秒（如 30 秒），自动触发 GPU 纹理缓存裁剪与非必要视图状态回收，确保后台静默总内存回落至极低水位。
-4. **语法高亮轻量异步化**：采用 `tree-sitter` 或轻量高亮表仅对卡片前 12 行执行增量高亮，并缓存高亮区间结果，杜绝主线程卡顿。
+1. **杜绝 GPUI `App` `RefCell` 重入崩溃**：
+   - GPUI 0.3 在 `cx.update(...)` 期间持有 `App` 的可变 `RefCell` 借用；若在此栈内同步调用 `NSWindow.setFrame_display`、`orderOut`、`NSApp.activateIgnoringOtherApps` 或 `NSApp.hide`，AppKit 可能同步触发 `windowDidMove:` / `windowDidBecomeKey:` / `windowDidResignKey:` 委托回调导致 `RefCell already borrowed`。
+   - 解决方案：在 [crates/clip-platform/src/macos/window.rs](../crates/clip-platform/src/macos/window.rs) 统一通过 GCD 主队列（`dispatch_async_f(&_dispatch_main_q, ...)`）以 FIFO 顺序异步执行窗口定位、配置、激活与隐藏，彻底脱离 GPUI 借用栈。
+2. **全屏覆盖 + 截图工具 100% 兼容**：
+   - GPUI `WindowKind::PopUp` 默认创建 `NSPanel`，其默认 `level = 101`（`NSPopUpWindowLevel`）且 `hidesOnDeactivate = YES`，会导致触发截图时抽屉 0ms 隐身或被截图层级跳过。
+   - 解决方案：所有浮层窗口（主抽屉、Quick Look、编辑器、设置窗、Paste Stack HUD）统一在创建后异步配置为 `NSStatusWindowLevel (25)`（高于 Dock `20` 与全屏应用，低于截图遮罩层）+ `hidesOnDeactivate = false` + `NSWindowSharingType::ReadOnly`；同时失焦回调自动识别系统与第三方截图/录屏进程并豁免自动收起，并配合顶栏 `📌 固定`（`⌘L`）开关。
+3. **主线程 `CFRunLoop` 刷新前台应用**：
+   - `clipd` 将剪贴板监听留在主线程并通过 `CFRunLoopRunInMode` 泵送事件循环，保证 `NSWorkspace.sharedWorkspace.frontmostApplication` 始终实时准确（而非缓存过期值）；Tokio IPC、定时 GC、异步网页标题抓取与 Apple Vision OCR 均运行在独立工作线程。
+4. **防回贴循环采集标记**：
+   - `MacAutoPaster::write_clipboard` 写入剪贴板时附加自定义 UTI `io.maccy-neo.self-paste`，`clipd` 监听到含该标记的剪贴板变更时跳过重入库，保护原始 `source_app_name` 与使用统计不被污染。
+5. **零额外依赖调用 Apple Vision OCR 与 App Icon 提取**：
+   - 直接通过 `objc2::msg_send!` 动态链接系统 `Vision.framework`（`VNRecognizeTextRequest` + `VNImageRequestHandler`，支持 `zh-Hans`/`zh-Hant`/`en-US` Accurate 模式），零第三方模型与体积膨胀。
+   - 应用图标通过 `NSImage::TIFFRepresentation` -> `NSBitmapImageRep` 转原生 PNG（避免多页 TIFF 兼容问题），再用 24 色相桶算法提取饱和主色调。
 
 ---
 
-## 6. 三端操作系统底层适配细节
+## 7. 三端底层适配规划对比
 
-| 核心能力 | macOS | Windows | Linux (X11 & Wayland) |
+| 核心能力 | macOS（已实现） | Windows（规划中） | Linux X11 & Wayland（规划中） |
 | :--- | :--- | :--- | :--- |
-| **剪贴板变化监听** | `NSPasteboard.general.changeCount` 动态退避轮询（活跃 200ms，空闲/锁屏降频至 1s，CPU < 0.1%） | `AddClipboardFormatListener` 监听 `WM_CLIPBOARDUPDATE`（纯事件驱动，零轮询） | **X11**：`XFixesSelectSelectionInput` 事件驱动；**Wayland**：优先 `ext-data-control-v1`，兼容 `wlr-data-control-unstable-v1`（Sway/Hyprland/KDE）；**GNOME (Mutter)** 提供 XWayland 兜底与可选轻量 GNOME Shell 扩展桥接 |
-| **源窗口关闭保活** | 系统原生保活 | 系统原生保活 | X11 / Wayland 源应用退出后会清空剪贴板，`clipd` 监听到变更落盘后主动接管/持久化数据 |
-| **密码器隐私过滤** | 严格检查 `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType` / `com.agilebits.onepassword` | 严格检查 `ExcludeClipboardContentFromMonitorProcessing` 与 `CanIncludeInClipboardHistory == 0` | 检查 `x-kde-passwordManagerHint` MIME + 常见密码器进程黑名单 |
-| **无焦点底部抽屉** | `NSPanel` 设置 `nonactivatingPanel`、`canJoinAllSpaces`、`fullScreenAuxiliary`，不打断全屏 App | `WS_EX_NOACTIVATE \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`，弹出前记录 `GetForegroundWindow()` | X11：`_NET_WM_STATE_ABOVE` + 无任务栏提示；Wayland：`wlr-layer-shell` 锚定屏幕底部覆盖层 |
-| **自动回贴机制** | 隐藏面板 -> 激活原应用 -> `CGEvent` 发送 `Cmd+V`（引导授予辅助功能权限，无权限优雅降级为仅写入） | 恢复原前台句柄 -> `SendInput` 发送 `Ctrl+V`（自动识别终端类窗口改发 `Ctrl+Shift+V`，支持自定义规则） | X11：`XTest` 发送快捷键（区分终端）；Wayland：支持配置 `wtype`/`ydotool` 或安全降级为“写入剪贴板 + 轻量提示” |
-| **来源 App 与图标提取** | `NSWorkspace.shared.frontmostApplication` 提取 Bundle ID、名称与图标主色 | `GetForegroundWindow` -> `GetWindowThreadProcessId` -> 可执行路径与图标提取 | X11：`_NET_ACTIVE_WINDOW` + `_NET_WM_PID` / `WM_CLASS`；Wayland：按合成器支持获取或回退通用标签 |
-| **零体积离线 OCR** | 调用系统原生 **Apple Vision** (`VNRecognizeTextRequest`) | 调用系统原生 **WinRT `Windows.Media.Ocr`** | 检测系统 `tesseract` 或按需下载轻量离线 OCR 插件 |
+| **剪贴板监听** | `NSPasteboard.changeCount` 动态退避轮询 + 主线程 `CFRunLoop` | `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) 事件驱动 | X11 `XFixes` / Wayland `ext-data-control-v1` & `wlr-data-control` |
+| **隐私标记拦截** | `ConcealedType` / `TransientType` / `AutoGeneratedType` / 1Password + 黑名单 | `ExcludeClipboardContentFromMonitorProcessing` & `CanIncludeInClipboardHistory == 0` | `x-kde-passwordManagerHint` + 进程黑名单 |
+| **浮层抽屉** | `NSPanel` (`NSStatusWindowLevel = 25`, `hidesOnDeactivate = false`, `FullScreenAuxiliary`) | `WS_EX_NOACTIVATE \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW` | X11 `_NET_WM_STATE_ABOVE` / Wayland `wlr-layer-shell` |
+| **自动回贴** | 写入多格式 + `SELF_PASTE_MARKER` + 激活前应用 + `CGEvent` `⌘V` | 恢复前句柄 + `SendInput` `Ctrl+V`（终端改发 `Ctrl+Shift+V`） | X11 `XTest` / Wayland `wtype` 或安全降级为仅复制 |
+| **零体积离线 OCR** | **Apple Vision**（已实现） | WinRT `Windows.Media.Ocr` | 可选 `tesseract` / 轻量离线插件 |
 
 ---
 
-## 7. 跨平台端到端加密同步设计（P2）
+## 8. 跨平台端到端加密同步规划（Phase 4）
 
 坚持 **BYOS（Bring Your Own Storage）** 与 **零知识加密（Zero-Knowledge E2EE）**：
 
-1. **密钥体系**：用户输入主口令（Sync Passphrase）-> 本地 `Argon2id` 派生主密钥（Master Key）-> 存入各平台系统安全钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
-2. **同步数据模型**：采用轻量 **Append-Only 操作日志（OpLog / CRDT-lite）+ 加密 Blob**：
-   - 元数据变更（新增、置顶、移入 Pinboard、编辑备注、删除墓碑）序列化后用 `ChaCha20-Poly1305` 加密上传。
-   - 大对象 Blob 按内容哈希去重，加密后仅上传一次，避免重复带宽消耗。
-3. **后端驱动抽象（`SyncBackend` Trait）**：
-   - `WebDavBackend`（坚果云 / Nextcloud / 群晖 NAS）
-   - `S3Backend`（Cloudflare R2 / MinIO / 阿里云 OSS / AWS S3）
-   - `DirectoryBackend`（直接同步至 Syncthing / Dropbox / iCloud Drive 本地目录）
-   - `LanP2PBackend`（局域网 mDNS 发现 + Noise/TLS 双向认证直连）
+1. **密钥体系**：用户主口令 -> 本地 `Argon2id` 派生主密钥 -> 存入系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
+2. **数据模型**：Append-Only 增量操作日志（OpLog）+ 内容寻址加密 Blob（`ChaCha20-Poly1305`），相同大对象仅加密上传一次。
+3. **后端抽象（`SyncBackend` Trait）**：支持 WebDAV（坚果云 / Nextcloud / NAS）、S3 兼容存储（R2 / MinIO / OSS）、同步目录（Syncthing / iCloud Drive）与局域网 mDNS P2P 直连。
 
 ---
 
-## 8. Phase 0 技术验证（PoC）准出清单
+## 9. Phase 0 / macOS 里程碑验收记录
 
-在进入正式业务编码前，计划用 1–2 周完成以下核心风险验证，全部通过即冻结基础底座：
-
-- [ ] **PoC-1（GPUI 三端构建与中文 IME 验证）**：在 macOS、Windows、Linux（X11 & Wayland）分别编译运行 GPUI 最小搜索框窗口，验证中文拼音输入法预编辑、选词、退格与候选框定位无严重阻断缺陷。
-- [ ] **PoC-2（Paste 风格底部无焦点抽屉验证）**：验证全屏应用下热键呼出底部横向卡片窗口不抢占 Spaces、关闭后焦点秒回原应用并成功自动粘贴。
-- [ ] **PoC-3（三端剪贴板监听与隐私拦截验证）**：验证文本/图片/富文本采集、密码管理器敏感标记拦截、以及后台空闲 1 小时内存稳定在 **< 20 MB**、CPU **< 0.1%**。
-- [ ] **PoC-4（10 万条模拟数据压测）**：验证 SQLite WAL + FTS5 + `nucleo` 混合拼音模糊检索耗时 **< 15 ms**，横向卡片虚拟滚动帧率稳定 60–120fps。
+- [x] **PoC-1（GPUI 构建与中文 IME 验证）**：macOS Apple Silicon 免 Xcode 编译通过，自研单行/多行输入组件支持中文拼音预编辑与候选词上屏。
+- [x] **PoC-2（Paste 风格无焦点底部/顶部抽屉验证）**：支持多显示器光标跟随、全屏 Space 上方弹出、截屏工具兼容与自动回贴。
+- [x] **PoC-3（剪贴板监听、隐私拦截与常驻内存验证）**：文本/HTML/RTF/图片/文件采集、密码器隐私标记拦截通过，`clipd` 实测常驻 **12–19 MB RSS**。
+- [x] **PoC-4（10 万条数据检索压测）**：`bench_100k_search` 实测 **P50 0.67 ms / P95 1.10 ms / Max 1.25 ms**（远低于 15 ms SLA 红线）。
+- [ ] **Windows & Linux 原生事件层验证**：待在 Windows 11 与 Linux (X11/Wayland) 真机环境完成原生监听、回贴与中文 IME 实测。
