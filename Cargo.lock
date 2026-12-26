@@ -933,6 +933,7 @@ dependencies = [
  "clip-core",
  "clip-ipc",
  "clip-platform",
+ "serde_json",
  "tokio",
  "toml 0.8.23",
 ]

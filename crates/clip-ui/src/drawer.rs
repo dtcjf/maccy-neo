@@ -1,14 +1,15 @@
-use crate::card::{CARD_GAP, CARD_STRIDE, format_byte_size, render_clip_card};
+use crate::card::{CARD_GAP, CARD_STRIDE, DraggedClips, format_byte_size, render_clip_card};
 use crate::quick_look::QuickLookView;
 use crate::search_input::{SearchInput, SearchInputEvent};
 use crate::settings::SettingsView;
+use crate::stack_panel::StackPanelView;
 use crate::text_editor::EditClipView;
 use crate::theme::ThemePalette;
 use crate::tray_hotkey::{TrayAndHotkey, format_hotkey_label};
 use crate::window_ctrl;
 use clip_core::{
     ActiveAppInfo, AppConfig, ClipItem, ClipKind, PasteOutcome, PastePayload, Pinboard,
-    SearchQuery,
+    SearchQuery, StackState, TransformId, apply_transform,
 };
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use clip_platform::{AutoPaster, create_paster};
@@ -27,7 +28,7 @@ use tracing::{info, warn};
 
 pub const DRAWER_HEIGHT: f32 = 330.0;
 const PAGE_SIZE: usize = 60;
-const CONTEXT_MENU_WIDTH: f32 = 224.0;
+const CONTEXT_MENU_WIDTH: f32 = 228.0;
 
 const PINBOARD_ICONS: &[&str] = &["★", "💻", "📌", "🎨", "🔗", "📝", "⚡", "🔐"];
 const PINBOARD_COLORS: &[u32] = &[
@@ -46,6 +47,8 @@ actions!(
     [
         SelectPrev,
         SelectNext,
+        ExtendSelectPrev,
+        ExtendSelectNext,
         ConfirmPaste,
         ConfirmPlainPaste,
         CopySelected,
@@ -54,6 +57,10 @@ actions!(
         DeleteSelected,
         RenameSelected,
         EditSelected,
+        OpenTransformPalette,
+        TransformUp,
+        TransformDown,
+        PushSelectedToStack,
         OpenSettingsAction,
         NextPinboard,
         PrevPinboard,
@@ -102,6 +109,11 @@ enum ActiveModal {
     RenameClip {
         clip_id: i64,
     },
+    TransformPalette {
+        source_text: String,
+        actions: Vec<TransformId>,
+        selected_idx: usize,
+    },
 }
 
 pub struct DrawerView {
@@ -112,6 +124,7 @@ pub struct DrawerView {
     _activation_sub: Subscription,
     _appearance_sub: Subscription,
     scroll_handle: ScrollHandle,
+    transform_scroll: ScrollHandle,
     paster: Arc<dyn AutoPaster>,
     tokio_handle: tokio::runtime::Handle,
     tray_hotkey: Option<Rc<RefCell<TrayAndHotkey>>>,
@@ -122,8 +135,10 @@ pub struct DrawerView {
     quick_look_window: Option<WindowHandle<QuickLookView>>,
     edit_window: Option<WindowHandle<EditClipView>>,
     settings_window: Option<WindowHandle<SettingsView>>,
+    stack_window: Option<WindowHandle<StackPanelView>>,
 
     config: AppConfig,
+    stack_state: StackState,
     previous_app: Option<ActiveAppInfo>,
     pinboards: Vec<Pinboard>,
     active_pinboard: Option<i64>,
@@ -140,6 +155,7 @@ pub struct DrawerView {
     query_generation: u64,
 
     selected_idx: usize,
+    multi_selected: Vec<i64>,
     context_menu: Option<ContextMenuState>,
     pinboard_menu: Option<PinboardMenuState>,
     active_modal: Option<ActiveModal>,
@@ -151,6 +167,10 @@ impl DrawerView {
         cx.bind_keys([
             KeyBinding::new("left", SelectPrev, Some("Drawer")),
             KeyBinding::new("right", SelectNext, Some("Drawer")),
+            KeyBinding::new("shift-left", ExtendSelectPrev, Some("Drawer")),
+            KeyBinding::new("shift-right", ExtendSelectNext, Some("Drawer")),
+            KeyBinding::new("up", TransformUp, Some("Drawer")),
+            KeyBinding::new("down", TransformDown, Some("Drawer")),
             KeyBinding::new("ctrl-h", SelectPrev, Some("Drawer")),
             KeyBinding::new("ctrl-l", SelectNext, Some("Drawer")),
             KeyBinding::new("enter", ConfirmPaste, Some("Drawer")),
@@ -161,6 +181,14 @@ impl DrawerView {
             KeyBinding::new("cmd-k", OpenContextMenuAction, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-k", OpenContextMenuAction, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-t", OpenTransformPalette, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-t", OpenTransformPalette, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("shift-cmd-c", PushSelectedToStack, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("shift-ctrl-c", PushSelectedToStack, Some("Drawer")),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-c", CopySelected, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
@@ -286,7 +314,7 @@ impl DrawerView {
     ) -> Self {
         let search_input = cx.new(|cx| {
             SearchInput::new(
-                "搜索剪贴板（支持中文、拼音首字母、type:code / app:vscode）…",
+                "搜索剪贴板（支持中文、拼音首字母、OCR、type:code / app:vscode）…",
                 cx,
             )
         });
@@ -296,6 +324,7 @@ impl DrawerView {
             cx.subscribe_in(&search_input, window, |this, _, event, window, cx| match event {
                 SearchInputEvent::Changed => {
                     this.selected_idx = 0;
+                    this.multi_selected.clear();
                     this.context_menu = None;
                     this.pinboard_menu = None;
                     this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -315,7 +344,6 @@ impl DrawerView {
             }
         });
 
-        // Auto-hide drawer when user clicks outside into another application (unless a child window is active).
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if this.smoke_mode || !this.drawer_visible.get() || window.is_window_active() {
                 return;
@@ -338,16 +366,20 @@ impl DrawerView {
                                 view.quick_look_window,
                                 view.edit_window,
                                 view.settings_window,
+                                view.stack_window,
                             )
                         })
                         .ok();
-                    let child_active = if let Some((ql, edit, settings)) = child_handles {
+                    let child_active = if let Some((ql, edit, settings, stack)) = child_handles {
                         ql.and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
                             .unwrap_or(false)
                             || edit
                                 .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
                                 .unwrap_or(false)
                             || settings
+                                .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+                                .unwrap_or(false)
+                            || stack
                                 .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
                                 .unwrap_or(false)
                     } else {
@@ -379,6 +411,7 @@ impl DrawerView {
             _activation_sub: activation_sub,
             _appearance_sub: appearance_sub,
             scroll_handle: ScrollHandle::new(),
+            transform_scroll: ScrollHandle::new(),
             paster: Arc::from(create_paster()),
             tokio_handle,
             tray_hotkey,
@@ -388,7 +421,9 @@ impl DrawerView {
             quick_look_window: None,
             edit_window: None,
             settings_window: None,
+            stack_window: None,
             config,
+            stack_state: StackState::default(),
             previous_app: None,
             pinboards: Vec::new(),
             active_pinboard: None,
@@ -403,6 +438,7 @@ impl DrawerView {
             loading_more: false,
             query_generation: 0,
             selected_idx: 0,
+            multi_selected: Vec::new(),
             context_menu: None,
             pinboard_menu: None,
             active_modal: None,
@@ -420,6 +456,15 @@ impl DrawerView {
         &self.config
     }
 
+    pub fn previous_app_cloned(&self) -> Option<ActiveAppInfo> {
+        self.previous_app.clone()
+    }
+
+    pub fn set_stack_state(&mut self, state: StackState, cx: &mut Context<Self>) {
+        self.stack_state = state;
+        cx.notify();
+    }
+
     pub fn has_active_child_window(&self, cx: &mut App) -> bool {
         let ql = self
             .quick_look_window
@@ -433,7 +478,11 @@ impl DrawerView {
             .settings_window
             .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
             .unwrap_or(false);
-        ql || edit || settings
+        let stack = self
+            .stack_window
+            .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+            .unwrap_or(false);
+        ql || edit || settings || stack
     }
 
     pub fn apply_config(
@@ -463,10 +512,13 @@ impl DrawerView {
             window_ctrl::reposition_drawer_to_cursor_screen(win, DRAWER_HEIGHT, next.dock_position);
         }
 
-        if theme_changed
-            && let Some(ql) = self.quick_look_window
-        {
-            let _ = ql.update(cx, |view, _, cx| view.set_theme_mode(next.theme, cx));
+        if theme_changed {
+            if let Some(ql) = self.quick_look_window {
+                let _ = ql.update(cx, |view, _, cx| view.set_theme_mode(next.theme, cx));
+            }
+            if let Some(st) = self.stack_window {
+                let _ = st.update(cx, |view, _, cx| view.set_theme_mode(next.theme, cx));
+            }
         }
 
         cx.notify();
@@ -481,6 +533,7 @@ impl DrawerView {
         self.previous_app = prev_app;
         self.close_quick_look(false, None, cx);
         self.close_edit_window(false, None, cx);
+        self.multi_selected.clear();
         self.context_menu = None;
         self.pinboard_menu = None;
         self.active_modal = None;
@@ -506,7 +559,8 @@ impl DrawerView {
         self.active_modal = None;
         self.drawer_visible.set(false);
         window_ctrl::hide_window_native(window);
-        if restore_previous_app {
+        // Only call `cx.hide()` if Stack HUD isn't intentionally staying pinned on screen.
+        if restore_previous_app && self.stack_window.is_none() {
             cx.hide();
         }
         cx.notify();
@@ -526,7 +580,8 @@ impl DrawerView {
                     let ping = rt.block_on(send_request(&IpcRequest::Ping));
                     let boards = rt.block_on(send_request(&IpcRequest::ListPinboards));
                     let cfg = rt.block_on(send_request(&IpcRequest::GetConfig));
-                    (ping, boards, cfg)
+                    let stack = rt.block_on(send_request(&IpcRequest::GetStack));
+                    (ping, boards, cfg, stack)
                 })
                 .await;
 
@@ -559,6 +614,12 @@ impl DrawerView {
                 }
                 if let Ok(IpcResponse::Config(cfg)) = result.2 {
                     view.config = cfg;
+                }
+                if let Ok(IpcResponse::Stack(st)) = result.3 {
+                    view.stack_state = st.clone();
+                    if let Some(sw) = view.stack_window {
+                        let _ = sw.update(cx, |sv, _, cx| sv.set_state(st, cx));
+                    }
                 }
                 cx.notify();
             });
@@ -603,6 +664,8 @@ impl DrawerView {
                         if view.selected_idx >= view.items.len() {
                             view.selected_idx = view.items.len().saturating_sub(1);
                         }
+                        let live_ids: HashSet<i64> = view.items.iter().map(|i| i.id).collect();
+                        view.multi_selected.retain(|id| live_ids.contains(id));
                         view.sync_quick_look_item(cx);
                         cx.notify();
                     }
@@ -683,6 +746,7 @@ impl DrawerView {
         }
         self.context_menu = None;
         self.pinboard_menu = None;
+        self.multi_selected.clear();
         self.selected_idx = idx.min(self.items.len() - 1);
         self.ensure_selected_visible(window);
         self.maybe_load_more(self.selected_idx, cx);
@@ -690,10 +754,86 @@ impl DrawerView {
         cx.notify();
     }
 
+    pub fn toggle_multi_select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        let id = item.id;
+        // Include previously focused card when starting a multi-selection from single-select.
+        if self.multi_selected.is_empty()
+            && idx != self.selected_idx
+            && let Some(prev) = self.items.get(self.selected_idx)
+        {
+            self.multi_selected.push(prev.id);
+        }
+        if let Some(pos) = self.multi_selected.iter().position(|&x| x == id) {
+            self.multi_selected.remove(pos);
+        } else {
+            self.multi_selected.push(id);
+        }
+        self.selected_idx = idx;
+        self.context_menu = None;
+        self.ensure_selected_visible(window);
+        cx.notify();
+    }
+
+    pub fn range_select_to(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.items.len() {
+            return;
+        }
+        let start = self.selected_idx.min(idx);
+        let end = self.selected_idx.max(idx);
+        let forward = idx >= self.selected_idx;
+        let range: Vec<usize> = if forward {
+            (start..=end).collect()
+        } else {
+            (start..=end).rev().collect()
+        };
+        for i in range {
+            let cid = self.items[i].id;
+            if !self.multi_selected.contains(&cid) {
+                self.multi_selected.push(cid);
+            }
+        }
+        self.selected_idx = idx;
+        self.context_menu = None;
+        self.ensure_selected_visible(window);
+        self.maybe_load_more(idx, cx);
+        cx.notify();
+    }
+
+    fn extend_select(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.items.is_empty() || self.active_modal.is_some() {
+            return;
+        }
+        if self.multi_selected.is_empty()
+            && let Some(cur) = self.items.get(self.selected_idx)
+        {
+            self.multi_selected.push(cur.id);
+        }
+        let next = if delta < 0 {
+            self.selected_idx.saturating_sub((-delta) as usize)
+        } else {
+            (self.selected_idx + delta as usize).min(self.items.len() - 1)
+        };
+        self.range_select_to(next, window, cx);
+    }
+
+    fn active_selection_ids(&self) -> Vec<i64> {
+        if !self.multi_selected.is_empty() {
+            return self.multi_selected.clone();
+        }
+        self.items
+            .get(self.selected_idx)
+            .map(|i| vec![i.id])
+            .unwrap_or_default()
+    }
+
     pub fn step_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.items.is_empty() || self.active_modal.is_some() {
             return;
         }
+        self.multi_selected.clear();
         let next = if delta < 0 {
             self.selected_idx.saturating_sub((-delta) as usize)
         } else {
@@ -753,7 +893,7 @@ impl DrawerView {
         let card_x = 18.0 + (self.selected_idx as f32) * CARD_STRIDE - scroll_x + 36.0;
         self.context_menu = Some(ContextMenuState {
             item_idx: self.selected_idx,
-            anchor: point(px(card_x), px(64.0)),
+            anchor: point(px(card_x), px(60.0)),
         });
         cx.notify();
     }
@@ -778,6 +918,46 @@ impl DrawerView {
         self.step_selection(1, window, cx);
     }
 
+    fn extend_select_prev(
+        &mut self,
+        _: &ExtendSelectPrev,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_select(-1, window, cx);
+    }
+
+    fn extend_select_next(
+        &mut self,
+        _: &ExtendSelectNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_select(1, window, cx);
+    }
+
+    fn transform_up(&mut self, _: &TransformUp, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::TransformPalette { selected_idx, .. }) = &mut self.active_modal
+            && *selected_idx > 0
+        {
+            *selected_idx -= 1;
+            cx.notify();
+        }
+    }
+
+    fn transform_down(&mut self, _: &TransformDown, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::TransformPalette {
+            actions,
+            selected_idx,
+            ..
+        }) = &mut self.active_modal
+            && *selected_idx + 1 < actions.len()
+        {
+            *selected_idx += 1;
+            cx.notify();
+        }
+    }
+
     fn confirm_paste(&mut self, _: &ConfirmPaste, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_modal.is_some() {
             if !self.modal_input.read(cx).is_composing_ime() {
@@ -788,7 +968,11 @@ impl DrawerView {
         if self.search_input.read(cx).is_composing_ime() {
             return;
         }
-        self.paste_selected(false, window, cx);
+        if self.multi_selected.len() > 1 {
+            self.paste_multi_selected("\n", window, cx);
+        } else {
+            self.paste_selected(false, window, cx);
+        }
     }
 
     fn confirm_plain_paste(
@@ -800,7 +984,11 @@ impl DrawerView {
         if self.active_modal.is_some() {
             return;
         }
-        self.paste_selected(true, window, cx);
+        if self.multi_selected.len() > 1 {
+            self.paste_multi_selected(" ", window, cx);
+        } else {
+            self.paste_selected(true, window, cx);
+        }
     }
 
     fn copy_selected_action(
@@ -809,6 +997,17 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ActiveModal::TransformPalette {
+            source_text,
+            actions,
+            selected_idx,
+        }) = self.active_modal.clone()
+        {
+            if let Some(&tid) = actions.get(selected_idx) {
+                self.apply_and_deliver_transform(tid, &source_text, false, window, cx);
+            }
+            return;
+        }
         if self.active_modal.is_some() {
             return;
         }
@@ -861,7 +1060,10 @@ impl DrawerView {
                     let text_payload = if item.kind == ClipKind::Image && !plain_text {
                         content.text
                     } else {
-                        content.text.or_else(|| Some(item.preview_text.clone()))
+                        content
+                            .text
+                            .or(content.ocr_text)
+                            .or_else(|| Some(item.preview_text.clone()))
                     };
 
                     let payload = PastePayload {
@@ -901,6 +1103,64 @@ impl DrawerView {
         .detach();
     }
 
+    fn paste_multi_selected(
+        &mut self,
+        separator: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.active_selection_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let rt = self.tokio_handle.clone();
+        let paster = Arc::clone(&self.paster);
+        let prev_app = self.previous_app.clone();
+        self.multi_selected.clear();
+        self.hide_drawer(true, window, cx);
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut parts = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if let Ok(IpcResponse::ClipContent(Some(c))) =
+                            rt.block_on(send_request(&IpcRequest::GetClipContent { id }))
+                        {
+                            let piece = c
+                                .text
+                                .or(c.ocr_text)
+                                .unwrap_or_else(|| c.files.join("\n"));
+                            if !piece.is_empty() {
+                                parts.push(piece);
+                            }
+                        }
+                    }
+                    let merged = parts.join(separator);
+                    let payload = PastePayload {
+                        text: Some(merged),
+                        html: None,
+                        rtf: None,
+                        image_path: None,
+                        files: vec![],
+                        plain_text_only: true,
+                    };
+                    paster.write_clipboard(&payload)?;
+                    paster.restore_and_paste(prev_app.as_ref(), true)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.status_toast = Some(format!("批量粘贴失败：{err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn copy_selected_only(
         &mut self,
         plain_text: bool,
@@ -930,7 +1190,10 @@ impl DrawerView {
                     let text_payload = if item.kind == ClipKind::Image && !plain_text {
                         content.text
                     } else {
-                        content.text.or_else(|| Some(item.preview_text.clone()))
+                        content
+                            .text
+                            .or(content.ocr_text)
+                            .or_else(|| Some(item.preview_text.clone()))
                     };
 
                     let payload = PastePayload {
@@ -955,6 +1218,374 @@ impl DrawerView {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn extract_ocr_for_clip(&mut self, clip_id: i64, cx: &mut Context<Self>) {
+        self.status_toast = Some("正在调用 Apple Vision 识别图片文字…".into());
+        cx.notify();
+
+        let rt = self.tokio_handle.clone();
+        let paster = Arc::clone(&self.paster);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let resp = rt.block_on(send_request(&IpcRequest::RunOcr { id: clip_id }))?;
+                    match resp {
+                        IpcResponse::OcrText { text, .. } => {
+                            if !text.trim().is_empty() {
+                                let payload = PastePayload {
+                                    text: Some(text.clone()),
+                                    html: None,
+                                    rtf: None,
+                                    image_path: None,
+                                    files: vec![],
+                                    plain_text_only: true,
+                                };
+                                paster.write_clipboard(&payload)?;
+                            }
+                            Ok::<_, anyhow::Error>(text)
+                        }
+                        IpcResponse::Error { message } => anyhow::bail!(message),
+                        _ => anyhow::bail!("unexpected OCR response"),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(text) if text.trim().is_empty() => {
+                        view.status_toast = Some("未在图片中识别到文字内容".into());
+                    }
+                    Ok(text) => {
+                        view.status_toast = Some(format!(
+                            "已识别并复制 {} 字符图片文字（同时已写入全文检索）",
+                            text.chars().count()
+                        ));
+                        view.refresh_clips(cx);
+                    }
+                    Err(err) => {
+                        view.status_toast = Some(format!("{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_transform_palette_action(
+        &mut self,
+        _: &OpenTransformPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_transform_palette(window, cx);
+    }
+
+    fn open_transform_palette(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        let Some(item) = self.items.get(self.selected_idx).cloned() else {
+            return;
+        };
+        if item.kind == ClipKind::Image && item.ocr_text.is_none() {
+            self.status_toast = Some("请先对图片提取 OCR 文字后再执行文本转换".into());
+            cx.notify();
+            return;
+        }
+        let clip_id = item.id;
+        let kind = item.kind;
+        let fallback = item
+            .ocr_text
+            .clone()
+            .unwrap_or_else(|| item.preview_text.clone());
+        let rt = self.tokio_handle.clone();
+
+        cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move {
+                    match rt.block_on(send_request(&IpcRequest::GetClipContent { id: clip_id })) {
+                        Ok(IpcResponse::ClipContent(Some(c))) => {
+                            c.text.or(c.ocr_text).unwrap_or(fallback)
+                        }
+                        _ => fallback,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let actions = TransformId::ranked_for(kind, &text);
+                view.transform_scroll.set_offset(point(px(0.0), px(0.0)));
+                view.active_modal = Some(ActiveModal::TransformPalette {
+                    source_text: text,
+                    actions,
+                    selected_idx: 0,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_and_deliver_transform(
+        &mut self,
+        tid: TransformId,
+        source_text: &str,
+        paste_immediately: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match apply_transform(tid, source_text) {
+            Ok(transformed) => {
+                let paster = Arc::clone(&self.paster);
+                let prev_app = self.previous_app.clone();
+                let label = tid.label_zh();
+                self.active_modal = None;
+                self.hide_drawer(true, window, cx);
+
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let payload = PastePayload {
+                                text: Some(transformed),
+                                html: None,
+                                rtf: None,
+                                image_path: None,
+                                files: vec![],
+                                plain_text_only: true,
+                            };
+                            paster.write_clipboard(&payload)?;
+                            if paste_immediately {
+                                let _ = paster.restore_and_paste(prev_app.as_ref(), true)?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        match res {
+                            Ok(()) => {
+                                view.status_toast = Some(if paste_immediately {
+                                    format!("已执行「{label}」并粘贴")
+                                } else {
+                                    format!("已执行「{label}」并复制到剪贴板")
+                                });
+                            }
+                            Err(err) => {
+                                view.status_toast = Some(format!("转换执行失败：{err}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn push_selected_to_stack_action(
+        &mut self,
+        _: &PushSelectedToStack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.active_selection_ids();
+        if !ids.is_empty() {
+            self.push_clips_to_stack(ids, window, cx);
+        }
+    }
+
+    fn push_clips_to_stack(
+        &mut self,
+        clip_ids: Vec<i64>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if clip_ids.is_empty() {
+            return;
+        }
+        let count = clip_ids.len();
+        let rt = self.tokio_handle.clone();
+        self.multi_selected.clear();
+        self.context_menu = None;
+
+        cx.spawn(async move |this, cx| {
+            let resp = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(send_request(&IpcRequest::StackPushClips { clip_ids }))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(IpcResponse::Stack(st)) = resp {
+                    view.stack_state = st.clone();
+                    view.status_toast = Some(format!(
+                        "已将 {count} 项加入 Paste Stack（共 {} 项待粘贴）",
+                        st.items.len()
+                    ));
+                    if let Some(sw) = view.stack_window {
+                        let _ = sw.update(cx, |sv, _, cx| sv.set_state(st, cx));
+                    } else {
+                        view.open_or_toggle_stack_window(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn split_selected_into_stack(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(self.selected_idx).cloned() else {
+            return;
+        };
+        let clip_id = item.id;
+        let fallback = item.preview_text.clone();
+        let rt = self.tokio_handle.clone();
+        self.context_menu = None;
+
+        cx.spawn(async move |this, cx| {
+            let resp = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = match rt.block_on(send_request(&IpcRequest::GetClipContent {
+                        id: clip_id,
+                    })) {
+                        Ok(IpcResponse::ClipContent(Some(c))) => {
+                            c.text.or(c.ocr_text).unwrap_or(fallback)
+                        }
+                        _ => fallback,
+                    };
+                    rt.block_on(send_request(&IpcRequest::StackSplitText { text }))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(IpcResponse::Stack(st)) = resp {
+                    view.stack_state = st.clone();
+                    view.status_toast = Some(format!(
+                        "已按行拆分入队（当前队列共 {} 项）",
+                        st.items.len()
+                    ));
+                    if let Some(sw) = view.stack_window {
+                        let _ = sw.update(cx, |sv, _, cx| sv.set_state(st, cx));
+                    } else {
+                        view.open_or_toggle_stack_window(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_or_toggle_stack_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self.stack_window {
+            if existing
+                .update(cx, |_, w, _| w.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.stack_window = None;
+        }
+        let Some(drawer_handle) = self.self_handle else {
+            return;
+        };
+
+        let bounds = window_ctrl::compute_stack_hud_bounds(
+            cx,
+            330.0,
+            370.0,
+            DRAWER_HEIGHT,
+            self.config.dock_position,
+        );
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: None,
+            focus: false,
+            show: true,
+            ..Default::default()
+        };
+        let state = self.stack_state.clone();
+        let theme_mode = self.config.theme;
+        let rt = self.tokio_handle.clone();
+        let opening = cx.open_window(options, move |win, cx| {
+            cx.new(|cx| StackPanelView::new(state, theme_mode, rt, drawer_handle, win, cx))
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.stack_window = Some(handle);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_stack_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.stack_window.take() {
+            let _ = handle.update(cx, |_, w, _| {
+                window_ctrl::hide_window_native(w);
+                w.remove_window();
+            });
+        }
+        cx.notify();
+    }
+
+    fn pin_clips_to_board(
+        &mut self,
+        clip_ids: Vec<i64>,
+        pinboard_id: i64,
+        board_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if clip_ids.is_empty() {
+            return;
+        }
+        let count = clip_ids.len();
+        let already_map: HashSet<i64> = self
+            .items
+            .iter()
+            .filter(|it| it.pinboard_ids.contains(&pinboard_id))
+            .map(|it| it.id)
+            .collect();
+        let to_pin: Vec<i64> = clip_ids
+            .into_iter()
+            .filter(|id| !already_map.contains(id))
+            .collect();
+        if to_pin.is_empty() {
+            self.status_toast = Some(format!("所选卡片均已在「{board_name}」中"));
+            cx.notify();
+            return;
+        }
+        let rt = self.tokio_handle.clone();
+        self.multi_selected.clear();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    for cid in to_pin {
+                        let _ = rt.block_on(send_request(&IpcRequest::TogglePinboard {
+                            clip_id: cid,
+                            pinboard_id,
+                        }));
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.status_toast = Some(format!("已归档 {count} 张卡片到「{board_name}」★"));
+                view.refresh_clips(cx);
             });
         })
         .detach();
@@ -1034,6 +1665,11 @@ impl DrawerView {
         if self.context_menu.is_some() || self.pinboard_menu.is_some() {
             self.context_menu = None;
             self.pinboard_menu = None;
+            cx.notify();
+            return;
+        }
+        if !self.multi_selected.is_empty() {
+            self.multi_selected.clear();
             cx.notify();
             return;
         }
@@ -1147,6 +1783,15 @@ impl DrawerView {
         let rt = self.tokio_handle.clone();
 
         match modal {
+            ActiveModal::TransformPalette {
+                source_text,
+                actions,
+                selected_idx,
+            } => {
+                if let Some(&tid) = actions.get(selected_idx) {
+                    self.apply_and_deliver_transform(tid, &source_text, true, window, cx);
+                }
+            }
             ActiveModal::PinboardEditor {
                 editing_id,
                 icon,
@@ -1281,7 +1926,9 @@ impl DrawerView {
         let tokio_handle = self.tokio_handle.clone();
         let theme_mode = self.config.theme;
         let opening = cx.open_window(options, move |edit_win, cx| {
-            cx.new(|cx| EditClipView::new(item, theme_mode, tokio_handle, drawer_handle, edit_win, cx))
+            cx.new(|cx| {
+                EditClipView::new(item, theme_mode, tokio_handle, drawer_handle, edit_win, cx)
+            })
         });
 
         cx.spawn(async move |this, cx| {
@@ -1348,7 +1995,7 @@ impl DrawerView {
             return;
         };
 
-        let bounds = window_ctrl::compute_centered_window_bounds(cx, 580.0, 540.0);
+        let bounds = window_ctrl::compute_centered_window_bounds(cx, 580.0, 560.0);
         let options = WindowOptions {
             kind: WindowKind::PopUp,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1429,10 +2076,6 @@ impl DrawerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self.items.get(self.selected_idx) else {
-            return;
-        };
-        let clip_id = item.id;
         let (target_board, board_name) = if let Some(active) = self.active_pinboard {
             let name = self
                 .pinboards
@@ -1446,7 +2089,16 @@ impl DrawerView {
         } else {
             (1, "常用置顶".into())
         };
-        self.toggle_pin_for_board(clip_id, target_board, board_name, cx);
+
+        if self.multi_selected.len() > 1 {
+            let ids = self.multi_selected.clone();
+            self.pin_clips_to_board(ids, target_board, board_name, cx);
+            return;
+        }
+        let Some(item) = self.items.get(self.selected_idx) else {
+            return;
+        };
+        self.toggle_pin_for_board(item.id, target_board, board_name, cx);
     }
 
     fn toggle_pin_for_board(
@@ -1486,7 +2138,34 @@ impl DrawerView {
         if self.active_modal.is_some() {
             return;
         }
-        self.delete_selected_item(cx);
+        if self.multi_selected.len() > 1 {
+            self.batch_delete_selected(cx);
+        } else {
+            self.delete_selected_item(cx);
+        }
+    }
+
+    fn batch_delete_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = std::mem::take(&mut self.multi_selected);
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        let rt = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    for id in ids {
+                        let _ = rt.block_on(send_request(&IpcRequest::DeleteClip { id }));
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.status_toast = Some(format!("已批量删除 {count} 张卡片"));
+                view.refresh_clips(cx);
+            });
+        })
+        .detach();
     }
 
     fn delete_selected_item(&mut self, cx: &mut Context<Self>) {
@@ -1515,6 +2194,7 @@ impl DrawerView {
     fn switch_pinboard(&mut self, board_id: Option<i64>, cx: &mut Context<Self>) {
         self.active_pinboard = board_id;
         self.selected_idx = 0;
+        self.multi_selected.clear();
         self.context_menu = None;
         self.pinboard_menu = None;
         self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -1672,6 +2352,21 @@ impl DrawerView {
         cx.notify();
     }
 
+    fn on_transform_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
+        if dy.abs() > 0.1 {
+            let cur_y: f32 = self.transform_scroll.offset().y.into();
+            self.transform_scroll
+                .set_offset(point(px(0.0), px((cur_y + dy).min(0.0))));
+            cx.notify();
+        }
+    }
+
     pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         let next = !self.daemon_paused;
         let rt = self.tokio_handle.clone();
@@ -1709,12 +2404,10 @@ impl DrawerView {
         let pinned_ids = item.pinboard_ids.clone();
         let boards = self.pinboards.clone();
         let can_edit = !matches!(kind, ClipKind::Image | ClipKind::Files);
+        let is_multiline = item.meta.line_count.unwrap_or(1) > 1;
+        let ids_for_stack = self.active_selection_ids();
 
-        let has_extra_action = matches!(kind, ClipKind::Link | ClipKind::Files);
-        let row_count =
-            5 + usize::from(can_edit) + usize::from(has_extra_action) + boards.len().min(3) + 1;
-        let est_height = (row_count as f32) * 26.0 + 26.0;
-
+        let est_height = 295.0_f32;
         let raw_x: f32 = menu.anchor.x.into();
         let raw_y: f32 = menu.anchor.y.into();
         let left_x = raw_x
@@ -1730,7 +2423,9 @@ impl DrawerView {
             .left(px(left_x))
             .top(px(top_y))
             .w(px(CONTEXT_MENU_WIDTH))
-            .py(px(5.0))
+            .max_h(px(viewport_h - 16.0))
+            .overflow_hidden()
+            .py(px(4.0))
             .rounded(px(10.0))
             .bg(theme.modal_bg)
             .border_1()
@@ -1783,7 +2478,47 @@ impl DrawerView {
                     v.context_menu = None;
                     v.open_or_toggle_quick_look(w, cx);
                 }),
-            ))
+            ));
+
+        if kind == ClipKind::Image {
+            panel = panel.child(menu_row(
+                "ctx-ocr",
+                "提取图片文字 (OCR)",
+                "Vision",
+                false,
+                theme,
+                cx.listener(move |v, _, _, cx| {
+                    v.context_menu = None;
+                    v.extract_ocr_for_clip(clip_id, cx);
+                }),
+            ));
+        }
+
+        if can_edit {
+            panel = panel
+                .child(menu_row(
+                    "ctx-transform",
+                    "文本转换管道…",
+                    "⌘T",
+                    false,
+                    theme,
+                    cx.listener(|v, _, w, cx| {
+                        v.open_transform_palette(w, cx);
+                    }),
+                ))
+                .child(menu_row(
+                    "ctx-edit-text",
+                    "编辑文本内容",
+                    "⌘E",
+                    false,
+                    theme,
+                    cx.listener(|v, _, w, cx| {
+                        v.open_edit_clip_window(w, cx);
+                    }),
+                ));
+        }
+
+        panel = panel
             .child(menu_row(
                 "ctx-rename",
                 "重命名 / 添加备注",
@@ -1793,17 +2528,27 @@ impl DrawerView {
                 cx.listener(|v, _, w, cx| {
                     v.open_rename_modal(w, cx);
                 }),
+            ))
+            .child(menu_row(
+                "ctx-stack-push",
+                "加入 Paste Stack 队列",
+                "⇧⌘C",
+                false,
+                theme,
+                cx.listener(move |v, _, w, cx| {
+                    v.push_clips_to_stack(ids_for_stack.clone(), w, cx);
+                }),
             ));
 
-        if can_edit {
+        if can_edit && is_multiline {
             panel = panel.child(menu_row(
-                "ctx-edit-text",
-                "编辑文本内容",
-                "⌘E",
+                "ctx-stack-split",
+                "按行拆分入队 (Split)",
+                "",
                 false,
                 theme,
                 cx.listener(|v, _, w, cx| {
-                    v.open_edit_clip_window(w, cx);
+                    v.split_selected_into_stack(w, cx);
                 }),
             ));
         }
@@ -1836,7 +2581,7 @@ impl DrawerView {
 
         if !boards.is_empty() {
             panel = panel.child(menu_divider(theme));
-            for board in boards.into_iter().take(3) {
+            for board in boards.into_iter().take(2) {
                 let bid = board.id;
                 let bname = board.name.clone();
                 let is_in = pinned_ids.contains(&bid);
@@ -1982,6 +2727,237 @@ impl DrawerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dialog = match modal {
+            ActiveModal::TransformPalette {
+                source_text,
+                actions,
+                selected_idx,
+            } => {
+                let cur_action = actions
+                    .get(*selected_idx)
+                    .copied()
+                    .unwrap_or(TransformId::TrimWhitespace);
+                let preview_res = apply_transform(cur_action, source_text);
+                let (preview_str, is_err) = match preview_res {
+                    Ok(s) => (s.chars().take(600).collect::<String>(), false),
+                    Err(e) => (e.to_string(), true),
+                };
+                let src_for_paste = source_text.clone();
+                let src_for_copy = source_text.clone();
+
+                div()
+                    .w(px(720.0))
+                    .h(px(278.0))
+                    .rounded(px(12.0))
+                    .bg(theme.modal_bg)
+                    .border_1()
+                    .border_color(theme.drawer_border)
+                    .shadow_lg()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("文本与代码转换管道（20 种内置动作 · 实时预览）"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("↑/↓ 切换 · Enter 转换并粘贴 · ⌘C 仅复制 · Esc 取消"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .gap(px(10.0))
+                            // Left: transform list
+                            .child(
+                                div()
+                                    .id("transform-list-scroll")
+                                    .w(px(310.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.transform_scroll)
+                                    .on_scroll(cx.listener(Self::on_transform_wheel))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .children(actions.iter().enumerate().map(|(i, &tid)| {
+                                        let active = i == *selected_idx;
+                                        let src_click = source_text.clone();
+                                        div()
+                                            .id(("tr-opt", i))
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                theme.accent
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.pill_bg
+                                                })
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |v, ev: &gpui::MouseDownEvent, w, cx| {
+                                                    if let Some(ActiveModal::TransformPalette {
+                                                        selected_idx,
+                                                        ..
+                                                    }) = &mut v.active_modal
+                                                    {
+                                                        *selected_idx = i;
+                                                    }
+                                                    if ev.click_count >= 2 {
+                                                        v.apply_and_deliver_transform(
+                                                            tid, &src_click, true, w, cx,
+                                                        );
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if active {
+                                                        rgb(0xFFFFFF)
+                                                    } else {
+                                                        theme.text_primary
+                                                    })
+                                                    .truncate()
+                                                    .child(tid.label_zh()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if active {
+                                                        rgba(0xFFFFFF28)
+                                                    } else {
+                                                        theme.pill_bg
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .text_color(if active {
+                                                        rgb(0xFFFFFF)
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .flex_none()
+                                                    .child(tid.category()),
+                                            )
+                                    })),
+                            )
+                            // Right: live output preview + actions
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .w_full()
+                                            .rounded(px(8.0))
+                                            .bg(theme.code_bg)
+                                            .border_1()
+                                            .border_color(theme.divider)
+                                            .p(px(10.0))
+                                            .overflow_hidden()
+                                            .whitespace_normal()
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.5))
+                                            .text_color(if is_err {
+                                                theme.danger
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(SharedString::from(preview_str)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("tr-copy-only")
+                                                    .px(px(11.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(theme.pill_bg)
+                                                    .hover(|s| s.bg(theme.pill_hover_bg))
+                                                    .text_size(px(12.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |v, _, w, cx| {
+                                                            v.apply_and_deliver_transform(
+                                                                cur_action,
+                                                                &src_for_copy,
+                                                                false,
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("仅复制 (⌘C)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("tr-apply-paste")
+                                                    .px(px(13.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .hover(|s| s.bg(theme.accent_hover))
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |v, _, w, cx| {
+                                                            v.apply_and_deliver_transform(
+                                                                cur_action,
+                                                                &src_for_paste,
+                                                                true,
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("转换并粘贴 ⏎"),
+                                            ),
+                                    ),
+                            ),
+                    )
+            }
             ActiveModal::PinboardEditor {
                 editing_id,
                 icon,
@@ -2205,7 +3181,7 @@ impl DrawerView {
 }
 
 fn menu_divider(theme: &ThemePalette) -> impl IntoElement {
-    div().my(px(4.0)).mx(px(8.0)).h(px(1.0)).bg(theme.divider)
+    div().my(px(3.0)).mx(px(8.0)).h(px(1.0)).bg(theme.divider)
 }
 
 fn menu_row(
@@ -2225,14 +3201,14 @@ fn menu_row(
         .id(id)
         .mx(px(5.0))
         .px(px(9.0))
-        .py(px(4.5))
+        .py(px(4.0))
         .rounded(px(6.0))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .text_size(px(12.0))
+        .gap(px(10.0))
+        .text_size(px(11.5))
         .text_color(if danger {
             theme.danger
         } else {
@@ -2243,7 +3219,7 @@ fn menu_row(
         .child(div().truncate().child(label.into()))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(10.0))
                 .text_color(if danger {
                     theme.danger
                 } else {
@@ -2281,27 +3257,53 @@ impl Render for DrawerView {
         let right_spacer_w = (total_items.saturating_sub(end_idx) as f32) * CARD_STRIDE;
 
         let visible_cards: Vec<_> = (start_idx..end_idx)
-            .map(|idx| render_clip_card(idx, &self.items[idx], idx == self.selected_idx, &theme, cx))
+            .map(|idx| {
+                let item = &self.items[idx];
+                let multi_order = self
+                    .multi_selected
+                    .iter()
+                    .position(|&id| id == item.id)
+                    .map(|p| p + 1);
+                let drag_ids = if multi_order.is_some() {
+                    self.multi_selected.clone()
+                } else {
+                    vec![item.id]
+                };
+                render_clip_card(
+                    idx,
+                    item,
+                    idx == self.selected_idx,
+                    multi_order,
+                    drag_ids,
+                    &theme,
+                    cx,
+                )
+            })
             .collect();
 
         let metrics_text = if self.daemon_connected {
             format!(
-                "{:.1} ms · {}/{} 条 · 守护 {:.1} MB{}",
+                "{:.1} ms · {}/{} 条 · {:.1} MB",
                 self.last_query_ms,
                 self.items.len(),
                 self.total_count,
                 self.daemon_rss_kb as f64 / 1024.0,
-                if self.privacy_blocked > 0 {
-                    format!(" · 隐私拦截 {}", self.privacy_blocked)
-                } else {
-                    String::new()
-                }
             )
         } else {
-            "未连接 clipd 守护进程".to_string()
+            "未连接 clipd".to_string()
         };
 
+        let stack_label = if self.stack_state.active {
+            format!("● 队列 {}", self.stack_state.items.len())
+        } else if !self.stack_state.items.is_empty() {
+            format!("队列 {}", self.stack_state.items.len())
+        } else {
+            "队列".to_string()
+        };
+        let stack_highlighted = self.stack_state.active || !self.stack_state.items.is_empty();
+
         let all_active = self.active_pinboard.is_none();
+        let multi_count = self.multi_selected.len();
         let context_menu_el = self
             .context_menu
             .as_ref()
@@ -2329,6 +3331,10 @@ impl Render for DrawerView {
             .text_color(theme.text_primary)
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::extend_select_prev))
+            .on_action(cx.listener(Self::extend_select_next))
+            .on_action(cx.listener(Self::transform_up))
+            .on_action(cx.listener(Self::transform_down))
             .on_action(cx.listener(Self::confirm_paste))
             .on_action(cx.listener(Self::confirm_plain_paste))
             .on_action(cx.listener(Self::copy_selected_action))
@@ -2337,6 +3343,8 @@ impl Render for DrawerView {
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::rename_selected_action))
             .on_action(cx.listener(Self::edit_selected_action))
+            .on_action(cx.listener(Self::open_transform_palette_action))
+            .on_action(cx.listener(Self::push_selected_to_stack_action))
             .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::next_pinboard))
             .on_action(cx.listener(Self::prev_pinboard))
@@ -2378,7 +3386,7 @@ impl Render for DrawerView {
             .on_action(
                 cx.listener(|v, _: &PlainQuickPaste9, w, cx| v.quick_paste_slot(8, true, w, cx)),
             )
-            // Top bar: Search + Pinboards + New Pinboard + Live Metrics + Pause + Settings
+            // Top bar: Search + Pinboards (drop targets!) + "+" + Stack (drop target!) + Pause + Settings
             .child(
                 div()
                     .flex()
@@ -2388,8 +3396,7 @@ impl Render for DrawerView {
                     .px(px(18.0))
                     .pt(px(12.0))
                     .pb(px(10.0))
-                    // Search box
-                    .child(div().w(px(340.0)).flex_none().child(self.search_input.clone()))
+                    .child(div().w(px(320.0)).flex_none().child(self.search_input.clone()))
                     // Pinboard tabs + "+" button
                     .child(
                         div()
@@ -2425,9 +3432,11 @@ impl Render for DrawerView {
                             )
                             .children(self.pinboards.iter().map(|board| {
                                 let bid = board.id;
+                                let bname = board.name.clone();
                                 let active = self.active_pinboard == Some(bid);
                                 let label = format!("{} {}", board.icon, board.name);
                                 let board_for_menu = board.clone();
+                                let drop_color = rgb(board.color);
                                 div()
                                     .id(("tab-board", bid as usize))
                                     .px(px(12.0))
@@ -2446,6 +3455,19 @@ impl Render for DrawerView {
                                     } else {
                                         theme.text_secondary
                                     })
+                                    .drag_over::<DraggedClips>(move |s, _, _, _| {
+                                        s.bg(drop_color).text_color(rgb(0xFFFFFF))
+                                    })
+                                    .on_drop::<DraggedClips>(cx.listener(
+                                        move |v, drag: &DraggedClips, _, cx| {
+                                            v.pin_clips_to_board(
+                                                drag.clip_ids.clone(),
+                                                bid,
+                                                bname.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |v, _, _, cx| {
@@ -2494,18 +3516,52 @@ impl Render for DrawerView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .flex_none()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(metrics_text)),
                             )
                             .child(
                                 div()
-                                    .id("btn-pause")
+                                    .id("btn-stack")
                                     .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .bg(if stack_highlighted {
+                                        rgb(0x8B5CF6)
+                                    } else {
+                                        theme.pill_bg
+                                    })
+                                    .text_color(if stack_highlighted {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .drag_over::<DraggedClips>(|s, _, _, _| {
+                                        s.bg(rgb(0x8B5CF6)).text_color(rgb(0xFFFFFF))
+                                    })
+                                    .on_drop::<DraggedClips>(cx.listener(
+                                        |v, drag: &DraggedClips, w, cx| {
+                                            v.push_clips_to_stack(drag.clip_ids.clone(), w, cx);
+                                        },
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.open_or_toggle_stack_window(cx);
+                                        }),
+                                    )
+                                    .child(SharedString::from(stack_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-pause")
+                                    .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
@@ -2525,7 +3581,7 @@ impl Render for DrawerView {
                                         cx.listener(|v, _, _, cx| v.toggle_pause(cx)),
                                     )
                                     .child(if self.daemon_paused {
-                                        "隐私暂停中"
+                                        "暂停中"
                                     } else {
                                         "录制中"
                                     }),
@@ -2595,8 +3651,85 @@ impl Render for DrawerView {
                         )
                     }),
             )
-            // Bottom hint bar / toast
-            .child(
+            // Bottom bar: Multi-select action bar OR shortcut hints + toast
+            .child(if multi_count > 1 {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.0))
+                    .pb(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(0x8B5CF6))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(SharedString::from(format!("已多选 {multi_count} 项"))),
+                            )
+                            .child(batch_pill(
+                                "ms-merge-nl",
+                                "换行合并粘贴 ⏎",
+                                true,
+                                &theme,
+                                cx.listener(|v, _, w, cx| v.paste_multi_selected("\n", w, cx)),
+                            ))
+                            .child(batch_pill(
+                                "ms-merge-sp",
+                                "空格合并",
+                                false,
+                                &theme,
+                                cx.listener(|v, _, w, cx| v.paste_multi_selected(" ", w, cx)),
+                            ))
+                            .child(batch_pill(
+                                "ms-merge-comma",
+                                "逗号合并",
+                                false,
+                                &theme,
+                                cx.listener(|v, _, w, cx| v.paste_multi_selected(", ", w, cx)),
+                            ))
+                            .child(batch_pill(
+                                "ms-to-stack",
+                                "加入队列 ⇧⌘C",
+                                false,
+                                &theme,
+                                cx.listener(|v, _, w, cx| {
+                                    let ids = v.multi_selected.clone();
+                                    v.push_clips_to_stack(ids, w, cx);
+                                }),
+                            ))
+                            .child(batch_pill(
+                                "ms-del",
+                                "批量删除 ⌘⌫",
+                                false,
+                                &theme,
+                                cx.listener(|v, _, _, cx| v.batch_delete_selected(cx)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("ms-clear")
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|v, _, _, cx| {
+                                    v.multi_selected.clear();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("取消多选 (Esc)"),
+                    )
+                    .into_any_element()
+            } else {
                 div()
                     .flex()
                     .items_center()
@@ -2605,14 +3738,39 @@ impl Render for DrawerView {
                     .pb(px(8.0))
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("←/→ 选卡 · ⏎ 粘贴 · ⇧⏎ 纯文本 · ⌘C 复制 · Space 预览 · ⌘R 备注 · ⌘E 编辑 · ⌘, 设置 · 右键菜单")
+                    .child("←/→ 选卡 · ⇧←/→ 或 ⌘点击多选 · 拖拽卡片入看板/队列 · ⌘T 文本转换 · Space 预览 · ⌘R 备注 · ⌘E 编辑")
                     .when_some(self.status_toast.clone(), |el, msg| {
                         el.child(div().text_color(theme.accent_text).child(SharedString::from(msg)))
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             // Floating overlays (menus + modal)
             .when_some(context_menu_el, |el, menu| el.child(menu))
             .when_some(pinboard_menu_el, |el, menu| el.child(menu))
             .when_some(modal_el, |el, modal| el.child(modal))
     }
+}
+
+fn batch_pill(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    primary: bool,
+    theme: &ThemePalette,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(9.0))
+        .py(px(2.5))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .bg(if primary { theme.accent } else { theme.pill_bg })
+        .text_color(if primary {
+            rgb(0xFFFFFF)
+        } else {
+            theme.text_primary
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
 }

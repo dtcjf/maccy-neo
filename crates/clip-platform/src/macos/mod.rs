@@ -1,6 +1,7 @@
 pub mod app_icon;
 pub mod clipboard;
 pub mod launch_agent;
+pub mod ocr;
 pub mod paste;
 pub mod window;
 
@@ -9,6 +10,7 @@ pub use clipboard::{
     MacClipboardWatcher, frontmost_app_info, stop_main_run_loop, write_concealed_marker_item,
 };
 pub use launch_agent::set_launch_at_login;
+pub use ocr::{recognize_image_bytes, recognize_image_text};
 pub use paste::MacAutoPaster;
 pub use window::{
     cursor_screen_centered_bounds_gpui, cursor_screen_drawer_bounds_gpui, hide_window_raw,

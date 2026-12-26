@@ -10,5 +10,6 @@ clap.workspace = true
 clip-core = { path = "../clip-core" }
 clip-ipc = { path = "../clip-ipc" }
 clip-platform = { path = "../clip-platform" }
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true

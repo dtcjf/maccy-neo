@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clip_core::{
     AppConfig, CleanupReport, ClipContent, ClipItem, Pinboard, SearchQuery, SearchResult,
+    StackEntry, StackMode, StackState,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,15 @@ pub enum IpcRequest {
     GetConfig,
     UpdateConfig(AppConfig),
     RunCleanup,
+    RunOcr { id: i64 },
+    GetStack,
+    SetStackActive { active: bool, mode: StackMode },
+    StackPushClips { clip_ids: Vec<i64> },
+    StackSplitText { text: String },
+    StackPopNext,
+    StackPopAt { index: usize },
+    StackRemoveAt { index: usize },
+    StackClear,
     SetPaused { paused: bool },
     SeedMockData { count: usize },
 }
@@ -52,6 +62,15 @@ pub enum IpcResponse {
     },
     Config(AppConfig),
     Cleanup(CleanupReport),
+    OcrText {
+        id: i64,
+        text: String,
+    },
+    Stack(StackState),
+    StackPopped {
+        entry: Option<StackEntry>,
+        state: StackState,
+    },
     Seeded {
         count: usize,
         elapsed_ms: f64,

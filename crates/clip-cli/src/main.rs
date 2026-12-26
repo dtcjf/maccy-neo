@@ -1,3 +1,5 @@
+mod mcp;
+
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use clip_core::SearchQuery;
@@ -41,6 +43,10 @@ enum Command {
     Cleanup,
     /// Print active configuration (config.toml)
     Config,
+    /// Inspect current Paste Stack items
+    Stack,
+    /// Run a read-only MCP (Model Context Protocol) stdio server for Claude/Cursor/Zed
+    Mcp,
     /// macOS only: write a ConcealedType secret to NSPasteboard to verify privacy filtering
     TestConcealed,
 }
@@ -157,6 +163,24 @@ async fn main() -> Result<()> {
             }
             other => bail!("unexpected response: {other:?}"),
         },
+        Command::Stack => match send(IpcRequest::GetStack).await? {
+            IpcResponse::Stack(st) => {
+                println!(
+                    "Paste Stack | active={} | mode={} | items={}",
+                    st.active,
+                    st.mode.label_zh(),
+                    st.items.len()
+                );
+                for (i, entry) in st.items.iter().enumerate() {
+                    let line = entry.preview.replace('\n', " ↵ ");
+                    println!("  [{}] [{}] {}", i + 1, entry.kind.label_zh(), line);
+                }
+            }
+            other => bail!("unexpected response: {other:?}"),
+        },
+        Command::Mcp => {
+            mcp::run_mcp_stdio(&sock).await?;
+        }
         Command::TestConcealed => {
             #[cfg(target_os = "macos")]
             {

@@ -360,7 +360,7 @@ impl ClipStore {
             .query_row(
                 "SELECT id, content_hash, kind, preview_text, title_alias,
                         source_app_id, source_app_name, accent_color, thumb_path,
-                        byte_size, use_count, created_at_ms, updated_at_ms, meta_json
+                        byte_size, use_count, created_at_ms, updated_at_ms, meta_json, ocr_text
                  FROM clips WHERE id = ?1",
                 params![id],
                 row_to_clip_item,
@@ -381,11 +381,12 @@ impl ClipStore {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<ContentRow> = self
             .conn
             .query_row(
-                "SELECT kind, text_content, html_content, rtf_blob_hash, blob_hash, files_json
+                "SELECT kind, text_content, html_content, rtf_blob_hash, blob_hash, files_json, ocr_text
                  FROM clips WHERE id = ?1",
                 params![id],
                 |r| {
@@ -396,13 +397,21 @@ impl ClipStore {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((kind_str, text_content, html_content, rtf_blob_hash, blob_hash, files_json)) =
-            row
+        let Some((
+            kind_str,
+            text_content,
+            html_content,
+            rtf_blob_hash,
+            blob_hash,
+            files_json,
+            ocr_text,
+        )) = row
         else {
             return Ok(None);
         };
@@ -438,6 +447,7 @@ impl ClipStore {
             html: html_content,
             rtf,
             image_path,
+            ocr_text: ocr_text.filter(|s| !s.trim().is_empty()),
             files,
         }))
     }
@@ -772,6 +782,61 @@ impl ClipStore {
         Ok(true)
     }
 
+    /// Saves recognized OCR text for an image clip and indexes it into FTS5 + pinyin.
+    pub fn update_ocr_text(&mut self, id: i64, ocr_text: &str) -> Result<bool> {
+        let cleaned = ocr_text.trim();
+        if cleaned.is_empty() {
+            return Ok(false);
+        }
+        type OcrRow = (i64, String, String, Option<String>, String);
+        let row: Option<OcrRow> = self
+            .conn
+            .query_row(
+                "SELECT fts_seq, kind, preview_text, title_alias, source_app_name
+                 FROM clips WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((fts_seq, kind_str, preview_text, title_alias, app_name)) = row else {
+            return Ok(false);
+        };
+
+        let combined_pinyin = compose_searchable_text(cleaned, title_alias.as_deref(), None);
+        let (pinyin_full, pinyin_initials) = to_pinyin_index(&combined_pinyin);
+        let spaced_body = space_cjk_for_fts(&preview_text);
+        let spaced_alias = title_alias
+            .as_deref()
+            .map(space_cjk_for_fts)
+            .unwrap_or_default();
+        let spaced_ocr = space_cjk_for_fts(cleaned);
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE clips SET ocr_text = ?1, pinyin_full = ?2, pinyin_initials = ?3 WHERE id = ?4",
+            params![cleaned, pinyin_full, pinyin_initials, id],
+        )?;
+        tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![-fts_seq])?;
+        tx.execute(
+            "INSERT INTO clips_fts (
+                rowid, clip_id, kind_token, spaced_text, title_alias, ocr_text, source_app_name, pinyin_full, pinyin_initials
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                -fts_seq,
+                id,
+                format!("k_{kind_str}"),
+                spaced_body,
+                spaced_alias,
+                spaced_ocr,
+                app_name,
+                pinyin_full,
+                pinyin_initials,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn update_pinboard(&self, id: i64, name: &str, icon: &str, color: u32) -> Result<Pinboard> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -1066,7 +1131,7 @@ impl ClipStore {
         let mut sql = String::from(
             "SELECT c.id, c.content_hash, c.kind, c.preview_text, c.title_alias,
                     c.source_app_id, c.source_app_name, c.accent_color, c.thumb_path,
-                    c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json
+                    c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json, c.ocr_text
              FROM clips c ",
         );
         let mut where_clauses = Vec::new();
@@ -1144,7 +1209,7 @@ impl ClipStore {
                  )
                  SELECT c.id, c.content_hash, c.kind, c.preview_text, c.title_alias,
                         c.source_app_id, c.source_app_name, c.accent_color, c.thumb_path,
-                        c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json,
+                        c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json, c.ocr_text,
                         c.pinyin_full, c.pinyin_initials, c.text_content
                  FROM matched m
                  INNER JOIN clips c ON c.id = m.clip_id ",
@@ -1160,9 +1225,9 @@ impl ClipStore {
             if let Ok(mut stmt) = self.conn.prepare(&sql) {
                 let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |r| {
                     let item = row_to_clip_item(r)?;
-                    let py_full: String = r.get(14)?;
-                    let py_init: String = r.get(15)?;
-                    let full_text: Option<String> = r.get(16)?;
+                    let py_full: String = r.get(15)?;
+                    let py_init: String = r.get(16)?;
+                    let full_text: Option<String> = r.get(17)?;
                     Ok(Candidate {
                         item,
                         py_full,
@@ -1182,7 +1247,7 @@ impl ClipStore {
             let mut sql = String::from(
                 "SELECT c.id, c.content_hash, c.kind, c.preview_text, c.title_alias,
                         c.source_app_id, c.source_app_name, c.accent_color, c.thumb_path,
-                        c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json,
+                        c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json, c.ocr_text,
                         c.pinyin_full, c.pinyin_initials, c.text_content
                  FROM clips c ",
             );
@@ -1213,9 +1278,9 @@ impl ClipStore {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |r| {
                 let item = row_to_clip_item(r)?;
-                let py_full: String = r.get(14)?;
-                let py_init: String = r.get(15)?;
-                let full_text: Option<String> = r.get(16)?;
+                let py_full: String = r.get(15)?;
+                let py_init: String = r.get(16)?;
+                let full_text: Option<String> = r.get(17)?;
                 Ok(Candidate {
                     item,
                     py_full,
@@ -1250,6 +1315,7 @@ impl ClipStore {
                 for hay in [
                     cand.item.preview_text.as_str(),
                     cand.item.title_alias.as_deref().unwrap_or(""),
+                    cand.item.ocr_text.as_deref().unwrap_or(""),
                     cand.item.source_app_name.as_str(),
                     cand.py_full.as_str(),
                     cand.py_init.as_str(),
@@ -1460,12 +1526,14 @@ fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     let kind_str: String = r.get(2)?;
     let meta_json: String = r.get(13)?;
     let meta: ClipMeta = serde_json::from_str(&meta_json).unwrap_or_default();
+    let ocr_text: Option<String> = r.get::<_, Option<String>>(14)?.filter(|s| !s.trim().is_empty());
     Ok(ClipItem {
         id: r.get(0)?,
         content_hash: r.get(1)?,
         kind: ClipKind::from_db_str(&kind_str),
         preview_text: r.get(3)?,
         title_alias: r.get(4)?,
+        ocr_text,
         source_app_id: r.get(5)?,
         source_app_name: r.get(6)?,
         source_app_icon: None,
@@ -1882,6 +1950,48 @@ mod tests {
         assert!(store.get_clip_item(link.id).unwrap().is_none());
 
         store.delete_pinboard(board.id).unwrap();
+
+        // 7. Image OCR text indexing + Chinese & pinyin search
+        let mut img_buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 128, 255, 255]))
+            .write_to(&mut img_buf, image::ImageFormat::Png)
+            .unwrap();
+        let img_clip = store
+            .ingest(&RawClipboardPayload {
+                text: None,
+                html: None,
+                rtf: None,
+                image_png: Some(img_buf.into_inner()),
+                image_dimensions: Some((16, 16)),
+                files: vec![],
+                source_app: app,
+                is_concealed: false,
+                is_transient: false,
+                is_auto_generated: false,
+                captured_at_ms: now_millis(),
+            })
+            .unwrap();
+        assert!(store.update_ocr_text(img_clip.id, "发票金额 8848 剪贴板截图").unwrap());
+        let ocr_zh = store
+            .query_clips(&SearchQuery {
+                query: "发票金额".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ocr_zh.items.len(), 1);
+        assert_eq!(ocr_zh.items[0].id, img_clip.id);
+        assert!(ocr_zh.items[0].ocr_text.as_deref().unwrap().contains("8848"));
+
+        let ocr_py = store
+            .query_clips(&SearchQuery {
+                query: "fpje".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ocr_py.items.len(), 1);
+        assert_eq!(ocr_py.items[0].id, img_clip.id);
     }
 
     #[test]

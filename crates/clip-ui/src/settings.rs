@@ -494,6 +494,38 @@ impl Render for SettingsView {
                                     )
                                 },
                             ),
+                            setting_row(
+                                "自动离线图片 OCR (Apple Vision)",
+                                &theme,
+                                {
+                                    let next_val = !cfg.enable_ocr;
+                                    let next_cfg = AppConfig {
+                                        enable_ocr: next_val,
+                                        ..cfg.clone()
+                                    };
+                                    toggle_btn(
+                                        "opt-ocr",
+                                        cfg.enable_ocr,
+                                        &theme,
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.persist_config(
+                                                next_cfg.clone(),
+                                                if next_val {
+                                                    "已开启截图自动离线 OCR 索引"
+                                                } else {
+                                                    "已关闭自动 OCR（仍可手动提取图片文字）"
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                },
+                            ),
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("AI 工具接入（MCP）：将 `clip-cli mcp` 配置为 Claude / Cursor / Zed 的 stdio MCP Server 即可安全检索本地剪贴板。")
+                                .into_any_element(),
                             div()
                                 .pt(px(4.0))
                                 .flex()

@@ -3,6 +3,7 @@ mod drawer;
 mod quick_look;
 mod search_input;
 mod settings;
+mod stack_panel;
 mod syntax;
 mod text_editor;
 mod theme;
@@ -22,6 +23,7 @@ use gpui::{
 use quick_look::QuickLookView;
 use search_input::SearchInput;
 use settings::SettingsView;
+use stack_panel::StackPanelView;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -67,6 +69,7 @@ fn main() -> Result<()> {
             QuickLookView::bind_keys(cx);
             EditClipView::bind_keys(cx);
             SettingsView::bind_keys(cx);
+            StackPanelView::bind_keys(cx);
 
             let tray_hotkey = match TrayAndHotkey::init(&initial_config.hotkey) {
                 Ok(th) => {

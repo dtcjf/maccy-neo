@@ -137,6 +137,8 @@ pub struct ClipItem {
     pub kind: ClipKind,
     pub preview_text: String,
     pub title_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
     pub source_app_id: String,
     pub source_app_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +162,8 @@ pub struct ClipContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtf: Option<Vec<u8>>,
     pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
     pub files: Vec<String>,
 }
 

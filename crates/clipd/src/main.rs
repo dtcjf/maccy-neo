@@ -1,8 +1,10 @@
 use anyhow::Result;
 use clap::Parser;
-use clip_core::{AppConfig, ClipKind, PrivacyConfig, should_ignore};
+use clip_core::{AppConfig, ClipKind, PasteStackManager, PrivacyConfig, should_ignore};
 use clip_ipc::{IpcRequest, IpcResponse, default_endpoint_path, read_frame, write_frame};
-use clip_platform::{create_watcher, current_process_rss_kb, extract_app_icon_and_color};
+use clip_platform::{
+    create_watcher, current_process_rss_kb, extract_app_icon_and_color, recognize_image_text,
+};
 use clip_store::ClipStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,12 +30,14 @@ struct Args {
 
 struct DaemonState {
     store: Mutex<ClipStore>,
+    stack: Mutex<PasteStackManager>,
     config_path: PathBuf,
     config: RwLock<AppConfig>,
     privacy: RwLock<PrivacyConfig>,
     paused: AtomicBool,
     ignored_privacy_count: AtomicU64,
     link_tx: mpsc::UnboundedSender<(i64, String)>,
+    ocr_tx: mpsc::UnboundedSender<(i64, PathBuf)>,
 }
 
 fn main() -> Result<()> {
@@ -62,15 +66,18 @@ fn main() -> Result<()> {
     );
 
     let (link_tx, mut link_rx) = mpsc::unbounded_channel::<(i64, String)>();
+    let (ocr_tx, mut ocr_rx) = mpsc::unbounded_channel::<(i64, PathBuf)>();
 
     let state = Arc::new(DaemonState {
         store: Mutex::new(store),
+        stack: Mutex::new(PasteStackManager::new()),
         config_path,
         config: RwLock::new(config),
         privacy: RwLock::new(privacy),
         paused: AtomicBool::new(false),
         ignored_privacy_count: AtomicU64::new(0),
         link_tx,
+        ocr_tx,
     });
 
     let running = Arc::new(AtomicBool::new(true));
@@ -147,6 +154,36 @@ fn main() -> Result<()> {
                                 let _ = store.update_link_title(clip_id, &title);
                             }
                         });
+                    }
+                });
+
+                // Background sequential native OCR worker (Apple Vision on macOS)
+                let ocr_state = Arc::clone(&ipc_state);
+                tokio::spawn(async move {
+                    while let Some((clip_id, img_path)) = ocr_rx.recv().await {
+                        let enabled = ocr_state
+                            .config
+                            .read()
+                            .map(|c| c.enable_ocr)
+                            .unwrap_or(true);
+                        if !enabled {
+                            continue;
+                        }
+                        let ocr_res =
+                            tokio::task::spawn_blocking(move || recognize_image_text(&img_path))
+                                .await;
+                        if let Ok(Ok(text)) = ocr_res
+                            && !text.trim().is_empty()
+                            && let Ok(mut store) = ocr_state.store.lock()
+                        {
+                            match store.update_ocr_text(clip_id, &text) {
+                                Ok(true) => {
+                                    info!(id = clip_id, chars = text.chars().count(), "indexed image OCR text");
+                                }
+                                Err(err) => warn!(?err, id = clip_id, "failed to store OCR text"),
+                                _ => {}
+                            }
+                        }
                     }
                 });
 
@@ -241,6 +278,8 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
                 }
 
                 let link_candidate = payload.text.clone();
+                let mut ocr_job: Option<(i64, PathBuf)> = None;
+                let mut stack_item: Option<(i64, String, ClipKind)> = None;
                 if let Ok(mut store) = state.store.lock() {
                     match store.ingest(&payload) {
                         Ok(item) => {
@@ -251,15 +290,31 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
                                 bytes = item.byte_size,
                                 "captured clipboard item"
                             );
+                            stack_item = Some((item.id, item.preview_text.clone(), item.kind));
                             if item.kind == ClipKind::Link
                                 && item.meta.link_title.is_none()
                                 && let Some(url) = link_candidate
                             {
                                 let _ = state.link_tx.send((item.id, url.trim().to_string()));
+                            } else if item.kind == ClipKind::Image
+                                && item.ocr_text.is_none()
+                                && let Ok(Some(content)) = store.get_clip_content(item.id)
+                                && let Some(img_path) = content.image_path
+                            {
+                                ocr_job = Some((item.id, PathBuf::from(img_path)));
                             }
                         }
                         Err(err) => warn!(?err, "failed to ingest clipboard item"),
                     }
+                }
+                if let Some((id, path)) = ocr_job {
+                    let _ = state.ocr_tx.send((id, path));
+                }
+                if let Some((id, preview, kind)) = stack_item
+                    && let Ok(mut stack) = state.stack.lock()
+                    && stack.is_active()
+                {
+                    stack.push_clip(id, preview, kind);
                 }
             }
             Ok(None) => {}
@@ -316,7 +371,7 @@ async fn run_unix_ipc(
                         tokio::spawn(async move {
                             match read_frame::<_, IpcRequest>(&mut stream).await {
                                 Ok(req) => {
-                                    let resp = handle_request(&st, req);
+                                    let resp = handle_request_async(&st, req).await;
                                     if let Err(err) = write_frame(&mut stream, &resp).await {
                                         warn!(?err, "failed to write IPC response");
                                     }
@@ -364,7 +419,7 @@ async fn run_windows_ipc(
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     if let Ok(req) = read_frame::<_, IpcRequest>(&mut server).await {
-                        let resp = handle_request(&st, req);
+                        let resp = handle_request_async(&st, req).await;
                         let _ = write_frame(&mut server, &resp).await;
                     }
                 });
@@ -372,6 +427,61 @@ async fn run_windows_ipc(
         }
     }
     Ok(())
+}
+
+async fn handle_request_async(state: &Arc<DaemonState>, req: IpcRequest) -> IpcResponse {
+    if let IpcRequest::RunOcr { id } = req {
+        let img_path = match state.store.lock() {
+            Ok(store) => match store.get_clip_content(id) {
+                Ok(Some(c)) => {
+                    if let Some(existing) = c.ocr_text
+                        && !existing.trim().is_empty()
+                    {
+                        return IpcResponse::OcrText { id, text: existing };
+                    }
+                    c.image_path.map(PathBuf::from)
+                }
+                Ok(None) => {
+                    return IpcResponse::Error {
+                        message: "未找到该图片记录".into(),
+                    };
+                }
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    };
+                }
+            },
+            Err(e) => {
+                return IpcResponse::Error {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let Some(path) = img_path else {
+            return IpcResponse::Error {
+                message: "该记录不含可识别的图片文件".into(),
+            };
+        };
+        return match tokio::task::spawn_blocking(move || recognize_image_text(&path)).await {
+            Ok(Ok(text)) => {
+                if !text.trim().is_empty()
+                    && let Ok(mut store) = state.store.lock()
+                {
+                    let _ = store.update_ocr_text(id, &text);
+                }
+                IpcResponse::OcrText { id, text }
+            }
+            Ok(Err(e)) => IpcResponse::Error {
+                message: format!("OCR 识别失败：{e}"),
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("OCR 任务异常：{e}"),
+            },
+        };
+    }
+
+    handle_request(state, req)
 }
 
 fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
@@ -570,6 +680,81 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 },
             }
         }
+        IpcRequest::RunOcr { .. } => IpcResponse::Error {
+            message: "handled asynchronously".into(),
+        },
+        IpcRequest::GetStack => match state.stack.lock() {
+            Ok(stack) => IpcResponse::Stack(stack.snapshot()),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::SetStackActive { active, mode } => match state.stack.lock() {
+            Ok(mut stack) => IpcResponse::Stack(stack.set_active(active, mode)),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::StackPushClips { clip_ids } => {
+            let mut items_meta = Vec::with_capacity(clip_ids.len());
+            if let Ok(store) = state.store.lock() {
+                for id in clip_ids {
+                    if let Ok(Some(clip)) = store.get_clip_item(id) {
+                        items_meta.push((clip.id, clip.preview_text, clip.kind));
+                    }
+                }
+            }
+            match state.stack.lock() {
+                Ok(mut stack) => {
+                    for (id, preview, kind) in items_meta {
+                        stack.push_clip(id, preview, kind);
+                    }
+                    IpcResponse::Stack(stack.snapshot())
+                }
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::StackSplitText { text } => match state.stack.lock() {
+            Ok(mut stack) => {
+                let (_added, snap) = stack.push_split_lines(&text);
+                IpcResponse::Stack(snap)
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::StackPopNext => match state.stack.lock() {
+            Ok(mut stack) => {
+                let (entry, snap) = stack.pop_next();
+                IpcResponse::StackPopped { entry, state: snap }
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::StackPopAt { index } => match state.stack.lock() {
+            Ok(mut stack) => {
+                let (entry, snap) = stack.pop_at(index);
+                IpcResponse::StackPopped { entry, state: snap }
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::StackRemoveAt { index } => match state.stack.lock() {
+            Ok(mut stack) => IpcResponse::Stack(stack.remove_at(index)),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::StackClear => match state.stack.lock() {
+            Ok(mut stack) => IpcResponse::Stack(stack.clear()),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::SetPaused { paused } => {
             state.paused.store(paused, Ordering::Relaxed);
             IpcResponse::Ok

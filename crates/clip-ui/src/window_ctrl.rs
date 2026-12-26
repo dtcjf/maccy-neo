@@ -69,6 +69,27 @@ pub fn compute_centered_window_bounds(
     compute_centered_fallback(cx, preferred_width, preferred_height, 0.0, false)
 }
 
+/// Computes bounds for the floating Paste Stack HUD anchored near the right edge above the drawer.
+pub fn compute_stack_hud_bounds(
+    cx: &App,
+    width: f32,
+    height: f32,
+    drawer_height: f32,
+    dock_position: DockPosition,
+) -> Bounds<Pixels> {
+    let drawer = compute_drawer_bounds(cx, drawer_height, dock_position);
+    let dx: f32 = drawer.origin.x.into();
+    let dy: f32 = drawer.origin.y.into();
+    let dw: f32 = drawer.size.width.into();
+    let x = dx + (dw - width - 20.0).max(16.0);
+    let y = if dock_position == DockPosition::Top {
+        dy + drawer_height + 16.0
+    } else {
+        (dy - height - 16.0).max(40.0)
+    };
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
 fn compute_centered_fallback(
     cx: &App,
     preferred_width: f32,

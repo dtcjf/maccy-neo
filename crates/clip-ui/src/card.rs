@@ -3,7 +3,7 @@ use crate::syntax::highlight_code;
 use crate::theme::ThemePalette;
 use clip_core::{ClipItem, ClipKind, now_millis};
 use gpui::{
-    AnyElement, Context, MouseButton, MouseDownEvent, ObjectFit, SharedString, div, img,
+    AnyElement, Context, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window, div, img,
     prelude::*, px, rgb, rgba,
 };
 use std::path::PathBuf;
@@ -13,10 +13,38 @@ pub const CARD_HEIGHT: f32 = 224.0;
 pub const CARD_GAP: f32 = 12.0;
 pub const CARD_STRIDE: f32 = CARD_WIDTH + CARD_GAP;
 
+#[derive(Debug, Clone)]
+pub struct DraggedClips {
+    pub clip_ids: Vec<i64>,
+    pub label: String,
+}
+
+struct DragGhostView {
+    label: String,
+    accent: u32,
+}
+
+impl Render for DragGhostView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgb(self.accent))
+            .text_color(rgb(0xFFFFFF))
+            .text_size(px(12.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .shadow_lg()
+            .child(SharedString::from(self.label.clone()))
+    }
+}
+
 pub fn render_clip_card(
     idx: usize,
     item: &ClipItem,
     selected: bool,
+    multi_order: Option<usize>,
+    drag_clip_ids: Vec<i64>,
     theme: &ThemePalette,
     cx: &mut Context<DrawerView>,
 ) -> AnyElement {
@@ -37,7 +65,9 @@ pub fn render_clip_card(
     let footer_meta = build_footer_meta(item);
     let body = render_card_body(item, theme);
 
-    let border_col = if selected {
+    let border_col = if multi_order.is_some() {
+        rgb(0x8B5CF6)
+    } else if selected {
         theme.card_selected_border
     } else {
         theme.card_border
@@ -46,6 +76,16 @@ pub fn render_clip_card(
     let card_id = ("clip-card", item.id as usize);
     let app_icon_path = item.source_app_icon.clone();
     let alias_text = item.title_alias.clone();
+    let drag_label = if drag_clip_ids.len() > 1 {
+        format!("拖动 {} 张卡片 → 投入看板或队列", drag_clip_ids.len())
+    } else {
+        format!("拖动「{}」→ 投入看板或队列", item.source_app_name)
+    };
+    let drag_accent = item.accent_color;
+    let drag_payload = DraggedClips {
+        clip_ids: drag_clip_ids,
+        label: drag_label,
+    };
 
     div()
         .id(card_id)
@@ -60,12 +100,25 @@ pub fn render_clip_card(
         .border_2()
         .border_color(border_col)
         .cursor_pointer()
+        .on_drag(drag_payload, move |drag, _, _, cx| {
+            let label = drag.label.clone();
+            cx.new(|_| DragGhostView {
+                label,
+                accent: drag_accent,
+            })
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
-                view.select_index(idx, window, cx);
-                if ev.click_count >= 2 {
-                    view.paste_selected(ev.modifiers.shift, window, cx);
+                if ev.modifiers.platform {
+                    view.toggle_multi_select(idx, window, cx);
+                } else if ev.modifiers.shift {
+                    view.range_select_to(idx, window, cx);
+                } else {
+                    view.select_index(idx, window, cx);
+                    if ev.click_count >= 2 {
+                        view.paste_selected(ev.modifiers.shift, window, cx);
+                    }
                 }
             }),
         )
@@ -117,6 +170,18 @@ pub fn render_clip_card(
                         .gap(px(5.0))
                         .flex_none()
                         .text_size(px(11.0))
+                        .when_some(multi_order, |el, ord| {
+                            el.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(0x8B5CF6))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(SharedString::from(format!("#{ord}"))),
+                            )
+                        })
                         .when(is_pinned, |el| el.child("★"))
                         .child(SharedString::from(rel_time)),
                 ),
@@ -388,10 +453,15 @@ fn compact_lines(s: &str, max_lines: usize) -> String {
 fn build_footer_meta(item: &ClipItem) -> String {
     match item.kind {
         ClipKind::Image => {
-            if let (Some(w), Some(h)) = (item.meta.image_width, item.meta.image_height) {
-                format!("图片 · {w}×{h}")
+            let ocr_tag = if item.ocr_text.is_some() {
+                " · OCR"
             } else {
-                "图片".into()
+                ""
+            };
+            if let (Some(w), Some(h)) = (item.meta.image_width, item.meta.image_height) {
+                format!("图片 · {w}×{h}{ocr_tag}")
+            } else {
+                format!("图片{ocr_tag}")
             }
         }
         ClipKind::Color => "色值 · 双击回贴".into(),

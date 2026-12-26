@@ -247,6 +247,14 @@ impl QuickLookView {
         });
     }
 
+    fn copy_or_run_ocr(&mut self, cx: &mut Context<Self>) {
+        let clip_id = self.item.id;
+        let drawer = self.drawer_handle;
+        let _ = drawer.update(cx, |view, _, cx| {
+            view.extract_ocr_for_clip(clip_id, cx);
+        });
+    }
+
     fn scroll_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
         let cur_y: f32 = self.scroll_handle.offset().y.into();
         let next_y = (cur_y + delta_y).min(0.0);
@@ -294,9 +302,15 @@ impl QuickLookView {
                     .as_ref()
                     .and_then(|c| c.image_path.clone())
                     .or_else(|| self.item.thumb_path.clone());
-                if let Some(img_path) = path {
+                let ocr_text = self
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.ocr_text.clone())
+                    .or_else(|| self.item.ocr_text.clone());
+                let image_box = if let Some(img_path) = path {
                     div()
-                        .size_full()
+                        .flex_1()
+                        .w_full()
                         .rounded(px(10.0))
                         .bg(theme.image_matte_bg)
                         .border_1()
@@ -315,14 +329,60 @@ impl QuickLookView {
                         .into_any_element()
                 } else {
                     div()
-                        .size_full()
+                        .flex_1()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_color(theme.text_muted)
                         .child("图片文件不可用")
                         .into_any_element()
-                }
+                };
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(image_box)
+                    .when_some(ocr_text, |el, text| {
+                        el.child(
+                            div()
+                                .id("ql-ocr-box")
+                                .w_full()
+                                .max_h(px(110.0))
+                                .rounded(px(8.0))
+                                .bg(theme.code_bg)
+                                .border_1()
+                                .border_color(theme.divider)
+                                .p(px(10.0))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, _, cx| v.copy_or_run_ocr(cx)),
+                                )
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_text)
+                                        .child("Apple Vision OCR 识别文字（点击复制）"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.0))
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_normal()
+                                        .child(SharedString::from(text)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
             }
             ClipKind::Color => {
                 let swatch_rgb = self.item.meta.color_rgb.unwrap_or(0x3B82F6);
@@ -763,6 +823,24 @@ impl Render for QuickLookView {
                                             let _ = clip_platform::open_url(url.trim());
                                         })
                                         .child("打开链接"),
+                                )
+                            })
+                            .when(self.item.kind == ClipKind::Image, |el| {
+                                el.child(
+                                    div()
+                                        .id("ql-btn-ocr")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(theme.pill_bg)
+                                        .hover(|s| s.bg(theme.pill_hover_bg))
+                                        .text_size(px(11.5))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|v, _, _, cx| v.copy_or_run_ocr(cx)),
+                                        )
+                                        .child("提取文字 (OCR)"),
                                 )
                             })
                             .when(can_edit, |el| {

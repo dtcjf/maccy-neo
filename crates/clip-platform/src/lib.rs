@@ -148,3 +148,16 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &std::path::Path) -> Result<
         Ok(())
     }
 }
+
+/// Runs native offline OCR on an image file (macOS Apple Vision; returns empty on unsupported platforms).
+pub fn recognize_image_text(image_path: &std::path::Path) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recognize_image_text(image_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = image_path;
+        Ok(String::new())
+    }
+}
