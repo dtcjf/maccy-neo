@@ -1,9 +1,39 @@
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSScreen, NSView};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::ffi::c_void;
 
-fn target_screen(mtm: MainThreadMarker) -> Option<objc2::rc::Retained<NSScreen>> {
+#[repr(C)]
+struct DispatchQueue {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: DispatchQueue;
+    fn dispatch_async_f(
+        queue: *const DispatchQueue,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+fn dispatch_main_async(f: impl FnOnce() + 'static) {
+    extern "C" fn trampoline(ctx: *mut c_void) {
+        let task = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce()>) };
+        task();
+    }
+    let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(f));
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const DispatchQueue,
+            Box::into_raw(boxed) as *mut c_void,
+            trampoline,
+        );
+    }
+}
+
+fn target_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     let mouse = NSEvent::mouseLocation();
     let screens = NSScreen::screens(mtm);
     for screen in screens.iter() {
@@ -92,6 +122,9 @@ pub fn cursor_screen_centered_bounds_gpui(
 /// Moves and resizes the macOS `NSWindow` backing `ns_view` to the bottom or top edge of the
 /// display currently containing the mouse cursor.
 ///
+/// Deferred onto the GCD main queue so AppKit's synchronous `windowDidMove:` / `windowDidResize:`
+/// delegate callbacks never re-enter GPUI while an `App` `RefCell` borrow is active.
+///
 /// # Safety
 /// `ns_view` must be a valid pointer to an `NSView` on the main thread (e.g. from `AppKitWindowHandle`).
 pub unsafe fn reposition_window_to_cursor_screen(
@@ -110,13 +143,24 @@ pub unsafe fn reposition_window_to_cursor_screen(
     };
     let target = drawer_appkit_rect(&screen, drawer_height, dock_top);
     let view = unsafe { &*(ns_view as *const NSView) };
-    if let Some(win) = view.window() {
-        win.setFrame_display(target, true);
+    let Some(win) = view.window() else {
+        return;
+    };
+    if frames_close(win.frame(), target) {
+        return;
     }
+    let win_ptr = Retained::into_raw(win) as usize;
+    dispatch_main_async(move || {
+        if let Some(win) = unsafe { Retained::<NSWindow>::from_raw(win_ptr as *mut NSWindow) } {
+            win.setFrame_display(target, true);
+        }
+    });
 }
 
-/// Immediately hides (`orderOut:`) the macOS `NSWindow` backing `ns_view`, even if the app
-/// is already inactive (e.g. after a click-outside deactivation).
+/// Hides (`orderOut:`) the macOS `NSWindow` backing `ns_view`, even if the app is already
+/// inactive (e.g. after a click-outside deactivation).
+///
+/// Deferred onto the GCD main queue to avoid synchronous AppKit delegate re-entrancy into GPUI.
 ///
 /// # Safety
 /// `ns_view` must be a valid pointer to an `NSView` on the main thread.
@@ -125,7 +169,20 @@ pub unsafe fn hide_window_raw(ns_view: *mut c_void) {
         return;
     }
     let view = unsafe { &*(ns_view as *const NSView) };
-    if let Some(win) = view.window() {
-        win.orderOut(None);
-    }
+    let Some(win) = view.window() else {
+        return;
+    };
+    let win_ptr = Retained::into_raw(win) as usize;
+    dispatch_main_async(move || {
+        if let Some(win) = unsafe { Retained::<NSWindow>::from_raw(win_ptr as *mut NSWindow) } {
+            win.orderOut(None);
+        }
+    });
+}
+
+fn frames_close(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 0.5
+        && (a.origin.y - b.origin.y).abs() < 0.5
+        && (a.size.width - b.size.width).abs() < 0.5
+        && (a.size.height - b.size.height).abs() < 0.5
 }
