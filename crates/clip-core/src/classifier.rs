@@ -98,7 +98,71 @@ pub fn parse_color_rgb(s: &str) -> Option<u32> {
             return Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
         }
     }
+
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+        if parts.len() == 3 || parts.len() == 4 {
+            let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
+            let s: f32 = parts[1].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+            let l: f32 = parts[2].strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+            if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&l) {
+                return Some(hsl_to_rgb(h, s, l));
+            }
+        }
+    }
     None
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h as u32 {
+        0..60 => (c, x, 0.0),
+        60..120 => (x, c, 0.0),
+        120..180 => (0.0, c, x),
+        180..240 => (0.0, x, c),
+        240..300 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+pub fn rgb_to_hsl(rgb: u32) -> (u16, u8, u8) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) / 2.0;
+    let s = if d == 0.0 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs())
+    };
+    let h = if d == 0.0 {
+        0.0
+    } else if (max - r).abs() < f32::EPSILON {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < f32::EPSILON {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    (
+        h.round().rem_euclid(360.0) as u16,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
 }
 
 pub fn parse_url_domain(s: &str) -> Option<String> {
@@ -244,6 +308,14 @@ mod tests {
         let (kind, meta) = classify_text("rgba(255, 87, 51, 0.8)");
         assert_eq!(kind, ClipKind::Color);
         assert_eq!(meta.color_rgb, Some(0xFF5733));
+
+        let (kind, meta) = classify_text("hsl(217, 91%, 60%)");
+        assert_eq!(kind, ClipKind::Color);
+        assert!(meta.color_rgb.is_some());
+        let (h, s, l) = rgb_to_hsl(0x3B82F6);
+        assert!((215..=219).contains(&h));
+        assert!((89..=93).contains(&s));
+        assert!((58..=62).contains(&l));
     }
 
     #[test]

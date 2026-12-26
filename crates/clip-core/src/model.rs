@@ -153,6 +153,8 @@ pub struct ClipContent {
     pub kind: ClipKind,
     pub text: Option<String>,
     pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<Vec<u8>>,
     pub image_path: Option<String>,
     pub files: Vec<String>,
 }
@@ -185,6 +187,8 @@ pub struct SearchResult {
 pub struct PastePayload {
     pub text: Option<String>,
     pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<Vec<u8>>,
     pub image_path: Option<String>,
     pub files: Vec<String>,
     pub plain_text_only: bool,

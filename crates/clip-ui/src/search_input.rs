@@ -24,12 +24,14 @@ actions!(
         Paste,
         Cut,
         Copy,
+        SpaceKey,
     ]
 );
 
 #[derive(Debug, Clone)]
 pub enum SearchInputEvent {
     Changed,
+    ToggleQuickLook,
 }
 
 pub struct SearchInput {
@@ -57,6 +59,7 @@ impl SearchInput {
             KeyBinding::new("shift-right", SelectRight, Some("SearchInput")),
             KeyBinding::new("home", Home, Some("SearchInput")),
             KeyBinding::new("end", End, Some("SearchInput")),
+            KeyBinding::new("space", SpaceKey, Some("SearchInput")),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-a", SelectAll, Some("SearchInput")),
             #[cfg(not(target_os = "macos"))]
@@ -191,6 +194,17 @@ impl SearchInput {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
+        } else {
+            // No text selected in the search input -> let Drawer handle Cmd+C as "copy selected card".
+            cx.propagate();
+        }
+    }
+
+    fn space_key(&mut self, _: &SpaceKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() && !self.is_composing_ime() {
+            cx.emit(SearchInputEvent::ToggleQuickLook);
+        } else {
+            self.replace_text_in_range(None, " ", window, cx);
         }
     }
 
@@ -714,6 +728,7 @@ impl Render for SearchInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::space_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

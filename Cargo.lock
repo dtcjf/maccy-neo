@@ -998,6 +998,7 @@ dependencies = [
  "global-hotkey",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "tokio",
  "tracing",
  "tracing-subscriber",

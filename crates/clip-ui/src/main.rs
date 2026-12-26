@@ -1,25 +1,26 @@
 mod card;
 mod drawer;
+mod quick_look;
 mod search_input;
 mod tray_hotkey;
+mod window_ctrl;
 
 use anyhow::Result;
 use clap::Parser;
 use clip_ipc::{IpcRequest, send_request};
 use clip_platform::create_paster;
-use drawer::DrawerView;
+use drawer::{DRAWER_HEIGHT, DrawerView};
 use gpui::{
-    App, Bounds, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, point, prelude::*, px, size,
+    ActivationPolicy, App, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, prelude::*,
 };
+use quick_look::QuickLookView;
 use search_input::SearchInput;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 use tracing::{info, warn};
 use tray_hotkey::{SystemSignal, TrayAndHotkey};
-
-const DRAWER_HEIGHT: f32 = 330.0;
 
 #[derive(Parser, Debug)]
 #[command(name = "clip-ui", about = "Maccy-Neo GPUI visual clipboard shelf")]
@@ -50,8 +51,12 @@ fn main() -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            // Run as a macOS accessory utility (no Dock takeover, floats over full-screen Spaces).
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+
             SearchInput::bind_keys(cx);
             DrawerView::bind_keys(cx);
+            QuickLookView::bind_keys(cx);
 
             let tray_hotkey = match TrayAndHotkey::init() {
                 Ok(th) => {
@@ -65,7 +70,7 @@ fn main() -> Result<()> {
             };
 
             let paster = Rc::new(create_paster());
-            let bounds = compute_bottom_drawer_bounds(cx);
+            let bounds = window_ctrl::compute_drawer_bounds(cx, DRAWER_HEIGHT);
 
             let options = WindowOptions {
                 kind: WindowKind::PopUp,
@@ -79,16 +84,20 @@ fn main() -> Result<()> {
 
             let handle_cell: Rc<RefCell<Option<WindowHandle<DrawerView>>>> =
                 Rc::new(RefCell::new(None));
-            let visible_cell = Rc::new(RefCell::new(true));
+            let drawer_visible = Rc::new(Cell::new(true));
+            let smoke_mode = args.smoke_frames.is_some();
 
             let opening = cx.open_window(options, {
                 let tokio_handle = tokio_handle.clone();
                 let smoke_frames = args.smoke_frames;
+                let drawer_visible = Rc::clone(&drawer_visible);
                 move |window, cx| {
                     if let Some(frames) = smoke_frames {
                         schedule_smoke_exit(window, frames);
                     }
-                    cx.new(|cx| DrawerView::new(tokio_handle, window, cx))
+                    cx.new(|cx| {
+                        DrawerView::new(tokio_handle, drawer_visible, smoke_mode, window, cx)
+                    })
                 }
             });
 
@@ -97,7 +106,13 @@ fn main() -> Result<()> {
                 match opening.await {
                     Ok(handle) => {
                         *handle_cell_open.borrow_mut() = Some(handle);
-                        cx.update(|cx| cx.activate(true));
+                        cx.update(|cx| {
+                            let _ = handle.update(cx, |view, window, _| {
+                                view.set_self_handle(handle);
+                                window.activate_window();
+                            });
+                            cx.activate(true);
+                        });
                     }
                     Err(err) => {
                         warn!(?err, "failed to open GPUI drawer window");
@@ -110,7 +125,7 @@ fn main() -> Result<()> {
             // Poll global hotkey & tray menu signals on foreground executor
             if let Some(th) = tray_hotkey {
                 let handle_cell_poll = Rc::clone(&handle_cell);
-                let visible_poll = Rc::clone(&visible_cell);
+                let visible_poll = Rc::clone(&drawer_visible);
                 let paster_poll = Rc::clone(&paster);
                 cx.spawn(async move |cx| loop {
                     cx.background_executor()
@@ -125,20 +140,25 @@ fn main() -> Result<()> {
                             match sig {
                                 SystemSignal::Quit => cx.quit(),
                                 SystemSignal::ToggleDrawer => {
-                                    let is_visible = *visible_poll.borrow();
-                                    if is_visible {
-                                        *visible_poll.borrow_mut() = false;
-                                        cx.hide();
+                                    let Some(handle) = *handle_cell_poll.borrow() else {
+                                        continue;
+                                    };
+                                    if visible_poll.get() {
+                                        let _ = handle.update(cx, |view, window, cx| {
+                                            view.hide_drawer(true, window, cx);
+                                        });
                                     } else {
                                         let prev_app = paster_poll.capture_previous_app();
-                                        *visible_poll.borrow_mut() = true;
+                                        visible_poll.set(true);
+                                        let _ = handle.update(cx, |view, window, cx| {
+                                            window_ctrl::reposition_drawer_to_cursor_screen(
+                                                window,
+                                                DRAWER_HEIGHT,
+                                            );
+                                            window.activate_window();
+                                            view.on_drawer_shown(prev_app.clone(), window, cx);
+                                        });
                                         cx.activate(true);
-                                        if let Some(handle) = *handle_cell_poll.borrow() {
-                                            let _ = handle.update(cx, |view, window, cx| {
-                                                window.activate_window();
-                                                view.on_drawer_shown(prev_app.clone(), window, cx);
-                                            });
-                                        }
                                     }
                                 }
                             }
@@ -162,16 +182,6 @@ fn schedule_smoke_exit(window: &mut gpui::Window, remaining: u32) {
             window.refresh();
         }
     });
-}
-
-fn compute_bottom_drawer_bounds(cx: &App) -> Bounds<gpui::Pixels> {
-    if let Some(display) = cx.primary_display() {
-        let db = display.bounds();
-        let h = px(DRAWER_HEIGHT);
-        let y = db.origin.y + db.size.height - h;
-        return Bounds::new(point(db.origin.x, y), size(db.size.width, h));
-    }
-    Bounds::new(point(px(0.0), px(600.0)), size(px(1440.0), px(DRAWER_HEIGHT)))
 }
 
 fn ensure_daemon_running(rt: &tokio::runtime::Handle) {

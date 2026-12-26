@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS clips (
     preview_text TEXT NOT NULL,
     text_content TEXT,
     html_content TEXT,
+    rtf_blob_hash TEXT,
     blob_hash TEXT,
     thumb_path TEXT,
     files_json TEXT,

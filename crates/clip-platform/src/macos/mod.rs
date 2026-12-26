@@ -1,10 +1,15 @@
 pub mod clipboard;
 pub mod paste;
+pub mod window;
 
 pub use clipboard::{
     MacClipboardWatcher, frontmost_app_info, stop_main_run_loop, write_concealed_marker_item,
 };
 pub use paste::MacAutoPaster;
+pub use window::{
+    cursor_screen_centered_bounds_gpui, cursor_screen_drawer_bounds_gpui, hide_window_raw,
+    reposition_window_to_cursor_screen_bottom,
+};
 
 /// Reads live resident memory size via Mach `task_info(MACH_TASK_BASIC_INFO)`.
 pub fn current_rss_kb() -> u64 {

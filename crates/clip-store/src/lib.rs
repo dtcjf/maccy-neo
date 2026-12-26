@@ -48,6 +48,7 @@ impl ClipStore {
         let conn = Connection::open(&db_path).context("open sqlite database")?;
         conn.execute_batch(include_str!("schema.sql"))
             .context("initialize sqlite schema")?;
+        migrate_schema(&conn)?;
         let cas = CasStore::open(data_dir)?;
         let next_fts_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(fts_seq), 0) + 1 FROM clips", [], |r| r.get(0))
@@ -84,120 +85,169 @@ impl ClipStore {
     }
 
     pub fn ingest(&mut self, payload: &RawClipboardPayload) -> Result<ClipItem> {
-        let (kind, mut meta, preview, inline_text, blob_hash, thumb_path, files_json, byte_size, content_hash) =
-            if let Some(img_bytes) = payload.image_png.as_deref() {
-                let (bhash, _orig, tpath, w, h) = self.cas.put_image(img_bytes)?;
-                let hash = compute_content_hash(ClipKind::Image, None, Some(img_bytes), &[]);
-                let meta = ClipMeta {
-                    image_width: Some(w),
-                    image_height: Some(h),
-                    ..Default::default()
-                };
-                let preview = format!("图片 {w}×{h}");
-                (
-                    ClipKind::Image,
-                    meta,
-                    preview,
-                    None,
-                    Some(bhash),
-                    Some(tpath.to_string_lossy().to_string()),
-                    None,
-                    img_bytes.len() as i64,
-                    hash,
-                )
-            } else if !payload.files.is_empty() {
-                let hash = compute_content_hash(ClipKind::Files, None, None, &payload.files);
-                let first_name = Path::new(&payload.files[0])
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&payload.files[0]);
-                let preview = if payload.files.len() == 1 {
-                    format!("{first_name}\n{}", payload.files[0])
-                } else {
-                    format!("{first_name} 等 {} 个文件", payload.files.len())
-                };
-                let meta = ClipMeta {
-                    file_count: Some(payload.files.len() as u32),
-                    ..Default::default()
-                };
-                let files_json = serde_json::to_string(&payload.files)?;
-                (
-                    ClipKind::Files,
-                    meta,
-                    preview,
-                    Some(payload.files.join("\n")),
-                    None,
-                    None,
-                    Some(files_json),
-                    payload.approx_byte_size() as i64,
-                    hash,
-                )
-            } else {
-                let text = payload.text.as_deref().unwrap_or_default();
-                let (mut kind, meta) = classify_text(text);
-                if kind == ClipKind::Text && payload.html.is_some() {
-                    kind = ClipKind::Html;
-                }
-                let hash = compute_content_hash(kind, Some(text), None, &[]);
-                let preview = truncate_preview(text, PREVIEW_CHAR_LIMIT);
-                let (inline_text, blob_hash) = if text.len() <= INLINE_TEXT_LIMIT {
-                    (Some(text.to_string()), None)
-                } else {
-                    let bhash = self.cas.put_compressed_blob(text.as_bytes())?;
-                    (None, Some(bhash))
-                };
-                (
-                    kind,
-                    meta,
-                    preview,
-                    inline_text,
-                    blob_hash,
-                    None,
-                    None,
-                    text.len() as i64,
-                    hash,
-                )
+        let rtf_bytes = payload
+            .rtf
+            .as_deref()
+            .filter(|b| !b.is_empty());
+        let rtf_blob_hash = match rtf_bytes {
+            Some(bytes) => Some(self.cas.put_compressed_blob(bytes)?),
+            None => None,
+        };
+
+        let (
+            kind,
+            mut meta,
+            preview,
+            full_index_text,
+            inline_text,
+            blob_hash,
+            thumb_path,
+            files_json,
+            byte_size,
+            content_hash,
+        ) = if let Some(img_bytes) = payload.image_png.as_deref() {
+            let (bhash, _orig, tpath, w, h) = self.cas.put_image(img_bytes)?;
+            let hash = compute_content_hash(ClipKind::Image, None, Some(img_bytes), &[]);
+            let meta = ClipMeta {
+                image_width: Some(w),
+                image_height: Some(h),
+                ..Default::default()
             };
+            let preview = format!("图片 {w}×{h}");
+            (
+                ClipKind::Image,
+                meta,
+                preview.clone(),
+                preview,
+                None,
+                Some(bhash),
+                Some(tpath.to_string_lossy().to_string()),
+                None,
+                img_bytes.len() as i64,
+                hash,
+            )
+        } else if !payload.files.is_empty() {
+            let hash = compute_content_hash(ClipKind::Files, None, None, &payload.files);
+            let first_name = Path::new(&payload.files[0])
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&payload.files[0]);
+            let preview = if payload.files.len() == 1 {
+                format!("{first_name}\n{}", payload.files[0])
+            } else {
+                format!("{first_name} 等 {} 个文件", payload.files.len())
+            };
+            let meta = ClipMeta {
+                file_count: Some(payload.files.len() as u32),
+                ..Default::default()
+            };
+            let joined_files = payload.files.join("\n");
+            let files_json = serde_json::to_string(&payload.files)?;
+            (
+                ClipKind::Files,
+                meta,
+                preview,
+                joined_files.clone(),
+                Some(joined_files),
+                None,
+                None,
+                Some(files_json),
+                payload.approx_byte_size() as i64,
+                hash,
+            )
+        } else {
+            let text = payload.text.as_deref().unwrap_or_default();
+            let (mut kind, meta) = classify_text(text);
+            if kind == ClipKind::Text {
+                if payload.html.is_some() {
+                    kind = ClipKind::Html;
+                } else if rtf_blob_hash.is_some() {
+                    kind = ClipKind::Rtf;
+                }
+            }
+            let hash = if text.is_empty() && rtf_bytes.is_some() {
+                compute_content_hash(ClipKind::Rtf, None, rtf_bytes, &[])
+            } else {
+                compute_content_hash(kind, Some(text), None, &[])
+            };
+            let preview = if text.trim().is_empty() && rtf_blob_hash.is_some() {
+                "富文本 (RTF)".to_string()
+            } else {
+                truncate_preview(text, PREVIEW_CHAR_LIMIT)
+            };
+            let (inline_text, blob_hash) = if text.len() <= INLINE_TEXT_LIMIT {
+                (Some(text.to_string()), None)
+            } else {
+                let bhash = self.cas.put_compressed_blob(text.as_bytes())?;
+                (None, Some(bhash))
+            };
+            let byte_size = text.len()
+                + payload.html.as_ref().map_or(0, |s| s.len())
+                + rtf_bytes.map_or(0, |b| b.len());
+            (
+                kind,
+                meta,
+                preview,
+                text.to_string(),
+                inline_text,
+                blob_hash,
+                None,
+                None,
+                byte_size as i64,
+                hash,
+            )
+        };
 
         if let Some((w, h)) = payload.image_dimensions {
             meta.image_width.get_or_insert(w);
             meta.image_height.get_or_insert(h);
         }
 
-        let (pinyin_full, pinyin_initials) = to_pinyin_index(&preview);
+        let (pinyin_full, pinyin_initials) = to_pinyin_index(&full_index_text);
         let meta_json = serde_json::to_string(&meta)?;
         let now = payload.captured_at_ms;
         let tx = self.conn.transaction()?;
 
-        let existing_row: Option<(i64, i64)> = tx
+        let existing_row: Option<(i64, i64, String, String)> = tx
             .query_row(
-                "SELECT id, fts_seq FROM clips WHERE content_hash = ?1",
+                "SELECT id, fts_seq, COALESCE(title_alias, ''), COALESCE(ocr_text, '')
+                 FROM clips WHERE content_hash = ?1",
                 params![content_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
 
         let fts_seq = self.next_fts_seq;
         self.next_fts_seq += 1;
         let kind_tok = format!("k_{}", kind.as_str());
-        let spaced = space_cjk_for_fts(&preview);
+        let spaced = space_cjk_for_fts(&full_index_text);
 
-        let (clip_id, is_new) = if let Some((id, old_seq)) = existing_row {
+        let (clip_id, is_new) = if let Some((id, old_seq, title_alias, ocr_text)) = existing_row {
             tx.execute(
                 "UPDATE clips
                  SET updated_at_ms = ?1,
                      use_count = use_count + 1,
-                     source_app_id = ?2,
-                     source_app_name = ?3,
-                     accent_color = ?4,
-                     fts_seq = ?5
-                 WHERE id = ?6",
+                     kind = ?2,
+                     html_content = COALESCE(?3, html_content),
+                     rtf_blob_hash = COALESCE(?4, rtf_blob_hash),
+                     source_app_id = ?5,
+                     source_app_name = ?6,
+                     accent_color = ?7,
+                     fts_seq = ?8,
+                     pinyin_full = ?9,
+                     pinyin_initials = ?10
+                 WHERE id = ?11",
                 params![
                     now,
+                    kind.as_str(),
+                    payload.html,
+                    rtf_blob_hash,
                     payload.source_app.app_id,
                     payload.source_app.app_name,
                     payload.source_app.accent_color as i64,
                     fts_seq,
+                    pinyin_full,
+                    pinyin_initials,
                     id,
                 ],
             )?;
@@ -206,12 +256,14 @@ impl ClipStore {
             tx.execute(
                 "INSERT INTO clips_fts (
                     rowid, clip_id, kind_token, spaced_text, title_alias, ocr_text, source_app_name, pinyin_full, pinyin_initials
-                ) VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, ?7)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     -fts_seq,
                     id,
                     kind_tok,
                     spaced,
+                    title_alias,
+                    ocr_text,
                     payload.source_app.app_name,
                     pinyin_full,
                     pinyin_initials,
@@ -221,15 +273,15 @@ impl ClipStore {
         } else {
             tx.execute(
                 "INSERT INTO clips (
-                    content_hash, kind, preview_text, text_content, html_content,
+                    content_hash, kind, preview_text, text_content, html_content, rtf_blob_hash,
                     blob_hash, thumb_path, files_json, source_app_id, source_app_name,
                     accent_color, byte_size, use_count, created_at_ms, updated_at_ms,
                     fts_seq, meta_json, pinyin_full, pinyin_initials
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9, ?10,
-                    ?11, ?12, 1, ?13, ?14,
-                    ?15, ?16, ?17, ?18
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, 1, ?14, ?15,
+                    ?16, ?17, ?18, ?19
                 )",
                 params![
                     content_hash,
@@ -237,6 +289,7 @@ impl ClipStore {
                     preview,
                     inline_text,
                     payload.html,
+                    rtf_blob_hash,
                     blob_hash,
                     thumb_path,
                     files_json,
@@ -303,17 +356,30 @@ impl ClipStore {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<ContentRow> = self
             .conn
             .query_row(
-                    "SELECT kind, text_content, html_content, blob_hash, files_json FROM clips WHERE id = ?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
+                "SELECT kind, text_content, html_content, rtf_blob_hash, blob_hash, files_json
+                 FROM clips WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
 
-        let Some((kind_str, text_content, html_content, blob_hash, files_json)) = row else {
+        let Some((kind_str, text_content, html_content, rtf_blob_hash, blob_hash, files_json)) =
+            row
+        else {
             return Ok(None);
         };
         let kind = ClipKind::from_db_str(&kind_str);
@@ -331,6 +397,11 @@ impl ClipStore {
             text = Some(String::from_utf8_lossy(&raw).to_string());
         }
 
+        let rtf = match rtf_blob_hash.as_deref() {
+            Some(hash) => self.cas.get_compressed_blob(hash).ok(),
+            None => None,
+        };
+
         let files: Vec<String> = files_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -341,6 +412,7 @@ impl ClipStore {
             kind,
             text,
             html: html_content,
+            rtf,
             image_path,
             files,
         }))
@@ -460,6 +532,7 @@ impl ClipStore {
                 &parsed.free_terms,
                 &parsed.raw_free_text,
                 limit,
+                req.offset,
             )?
         };
 
@@ -526,6 +599,7 @@ impl ClipStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn query_with_fts_and_nucleo(
         &self,
         pinboard_id: Option<i64>,
@@ -534,9 +608,19 @@ impl ClipStore {
         free_terms: &[String],
         raw_free_text: &str,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<ClipItem>> {
-        let candidate_limit = (limit * 4).clamp(120, 220);
-        let mut candidates: Vec<(ClipItem, String, String)> = Vec::new();
+        struct Candidate {
+            item: ClipItem,
+            py_full: String,
+            py_init: String,
+            full_text: Option<String>,
+            from_fts: bool,
+        }
+
+        let needed = offset.saturating_add(limit);
+        let candidate_limit = (needed * 3).clamp(160, 600);
+        let mut candidates: Vec<Candidate> = Vec::new();
 
         if let Some(fts_expr) = build_fts_match_expr(free_terms, kind_filter, app_filter) {
             // Subquery reads ONLY the first `candidate_limit` matching entries from FTS5 in
@@ -551,7 +635,7 @@ impl ClipStore {
                  SELECT c.id, c.content_hash, c.kind, c.preview_text, c.title_alias,
                         c.source_app_id, c.source_app_name, c.accent_color, c.thumb_path,
                         c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json,
-                        c.pinyin_full, c.pinyin_initials
+                        c.pinyin_full, c.pinyin_initials, c.text_content
                  FROM matched m
                  INNER JOIN clips c ON c.id = m.clip_id ",
             );
@@ -568,7 +652,14 @@ impl ClipStore {
                     let item = row_to_clip_item(r)?;
                     let py_full: String = r.get(14)?;
                     let py_init: String = r.get(15)?;
-                    Ok((item, py_full, py_init))
+                    let full_text: Option<String> = r.get(16)?;
+                    Ok(Candidate {
+                        item,
+                        py_full,
+                        py_init,
+                        full_text,
+                        from_fts: true,
+                    })
                 })?;
                 for r in rows {
                     candidates.push(r?);
@@ -582,7 +673,7 @@ impl ClipStore {
                 "SELECT c.id, c.content_hash, c.kind, c.preview_text, c.title_alias,
                         c.source_app_id, c.source_app_name, c.accent_color, c.thumb_path,
                         c.byte_size, c.use_count, c.created_at_ms, c.updated_at_ms, c.meta_json,
-                        c.pinyin_full, c.pinyin_initials
+                        c.pinyin_full, c.pinyin_initials, c.text_content
                  FROM clips c ",
             );
             let mut where_clauses = Vec::new();
@@ -608,18 +699,25 @@ impl ClipStore {
             sql.push_str("ORDER BY c.updated_at_ms DESC LIMIT 600");
 
             let existing_ids: std::collections::HashSet<i64> =
-                candidates.iter().map(|(c, _, _)| c.id).collect();
+                candidates.iter().map(|c| c.item.id).collect();
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |r| {
                 let item = row_to_clip_item(r)?;
                 let py_full: String = r.get(14)?;
                 let py_init: String = r.get(15)?;
-                Ok((item, py_full, py_init))
+                let full_text: Option<String> = r.get(16)?;
+                Ok(Candidate {
+                    item,
+                    py_full,
+                    py_init,
+                    full_text,
+                    from_fts: false,
+                })
             })?;
             for r in rows {
-                let triple = r?;
-                if !existing_ids.contains(&triple.0.id) {
-                    candidates.push(triple);
+                let cand = r?;
+                if !existing_ids.contains(&cand.item.id) {
+                    candidates.push(cand);
                 }
             }
         }
@@ -637,14 +735,14 @@ impl ClipStore {
 
         let mut scored: Vec<(i64, ClipItem)> = candidates
             .into_iter()
-            .filter_map(|(item, py_full, py_init)| {
+            .filter_map(|cand| {
                 let mut best_score = 0u32;
                 for hay in [
-                    item.preview_text.as_str(),
-                    item.title_alias.as_deref().unwrap_or(""),
-                    item.source_app_name.as_str(),
-                    py_full.as_str(),
-                    py_init.as_str(),
+                    cand.item.preview_text.as_str(),
+                    cand.item.title_alias.as_deref().unwrap_or(""),
+                    cand.item.source_app_name.as_str(),
+                    cand.py_full.as_str(),
+                    cand.py_init.as_str(),
                 ] {
                     if hay.is_empty() {
                         continue;
@@ -657,20 +755,41 @@ impl ClipStore {
                         best_score = s;
                     }
                 }
-                if best_score == 0 {
-                    return None;
+                // If not matched in the 360-char preview, check the full inline text (bounded to 16 KiB).
+                if best_score == 0
+                    && let Some(ref full) = cand.full_text
+                    && full.len() > cand.item.preview_text.len()
+                {
+                    let slice = floor_char_boundary_slice(full, 16 * 1024);
+                    buf.clear();
+                    let u32_str = Utf32Str::new(slice, &mut buf);
+                    if let Some(s) = pattern.score(u32_str, &mut matcher) {
+                        best_score = s;
+                    }
                 }
-                let age_hours = ((now - item.updated_at_ms).max(0) as f64) / 3_600_000.0;
+                // Never drop a verified FTS5 match even if the hit occurred deep inside a >64 KiB CAS document.
+                if best_score == 0 {
+                    if cand.from_fts {
+                        best_score = 40;
+                    } else {
+                        return None;
+                    }
+                }
+                let age_hours = ((now - cand.item.updated_at_ms).max(0) as f64) / 3_600_000.0;
                 let recency_bonus = (200.0 / (1.0 + age_hours * 0.1)) as i64;
-                let freq_bonus = item.use_count.min(50) * 3;
+                let freq_bonus = cand.item.use_count.min(50) * 3;
                 let final_score = (best_score as i64) * 10 + recency_bonus + freq_bonus;
-                Some((final_score, item))
+                Some((final_score, cand.item))
             })
             .collect();
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated_at_ms.cmp(&a.1.updated_at_ms)));
-        scored.truncate(limit);
-        Ok(scored.into_iter().map(|(_, item)| item).collect())
+        Ok(scored
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, item)| item)
+            .collect())
     }
 
     fn pinboard_ids_for_clip(&self, clip_id: i64) -> Result<Vec<i64>> {
@@ -845,6 +964,29 @@ fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     })
 }
 
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(clips)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "rtf_blob_hash") {
+        conn.execute("ALTER TABLE clips ADD COLUMN rtf_blob_hash TEXT", [])
+            .context("add rtf_blob_hash column to clips")?;
+    }
+    Ok(())
+}
+
+fn floor_char_boundary_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn truncate_preview(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -947,6 +1089,167 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pinned_list.items.len(), 1);
+    }
+
+    #[test]
+    fn rtf_roundtrip_and_full_text_search_beyond_preview() {
+        let mut store = temp_store("rtf_fulltext");
+        let app = ActiveAppInfo::default();
+
+        // 1. RTF persistence & roundtrip
+        let rtf_raw = br"{\rtf1\ansi {\b Hello} Rich World}".to_vec();
+        let rtf_item = store
+            .ingest(&RawClipboardPayload {
+                text: Some("Hello Rich World".into()),
+                html: None,
+                rtf: Some(rtf_raw.clone()),
+                image_png: None,
+                image_dimensions: None,
+                files: vec![],
+                source_app: app.clone(),
+                is_concealed: false,
+                is_transient: false,
+                is_auto_generated: false,
+                captured_at_ms: now_millis(),
+            })
+            .unwrap();
+        assert_eq!(rtf_item.kind, ClipKind::Rtf);
+        let loaded = store.get_clip_content(rtf_item.id).unwrap().unwrap();
+        assert_eq!(loaded.rtf.as_deref(), Some(rtf_raw.as_slice()));
+        assert_eq!(loaded.text.as_deref(), Some("Hello Rich World"));
+
+        // 2. Full-text search beyond the 360-char preview window (including Chinese + English + large >64 KiB CAS doc)
+        let padding = "Lorem ipsum dolor sit amet. ".repeat(40); // > 1000 chars
+        let long_doc = format!("{padding}\n深层正文唯一暗号_NEEDLE_7788_跨平台剪贴板");
+        let long_item = store.ingest_text_simple(&long_doc, app.clone()).unwrap();
+        assert!(long_item.preview_text.chars().count() <= PREVIEW_CHAR_LIMIT + 1);
+        assert!(!long_item.preview_text.contains("NEEDLE_7788"));
+
+        let hit_en = store
+            .query_clips(&SearchQuery {
+                query: "NEEDLE_7788".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hit_en.items.len(), 1);
+        assert_eq!(hit_en.items[0].id, long_item.id);
+
+        let hit_zh = store
+            .query_clips(&SearchQuery {
+                query: "深层正文唯一暗号".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hit_zh.items.len(), 1);
+        assert_eq!(hit_zh.items[0].id, long_item.id);
+
+        // 3. Pagination (offset + limit) works for both timeline and search results
+        for i in 0..25 {
+            store
+                .ingest_text_simple(&format!("paginate_token item #{i}"), app.clone())
+                .unwrap();
+        }
+        let page1 = store
+            .query_clips(&SearchQuery {
+                query: "paginate_token".into(),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let page2 = store
+            .query_clips(&SearchQuery {
+                query: "paginate_token".into(),
+                limit: 10,
+                offset: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page1.items.len(), 10);
+        assert_eq!(page2.items.len(), 10);
+        assert_ne!(page1.items[0].id, page2.items[0].id);
+        assert!(!page1.items.iter().any(|a| page2.items.iter().any(|b| a.id == b.id)));
+
+        // 4. >64 KiB CAS-compressed document still found via FTS5 even though inline text_content is NULL
+        let cas_doc = format!(
+            "{} CAS_NEEDLE_9944 {}",
+            "alpha beta ".repeat(1500),
+            "omega ".repeat(12000)
+        );
+        assert!(cas_doc.len() > INLINE_TEXT_LIMIT);
+        let cas_item = store.ingest_text_simple(&cas_doc, app.clone()).unwrap();
+        let cas_hit = store
+            .query_clips(&SearchQuery {
+                query: "CAS_NEEDLE_9944".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cas_hit.items.len(), 1);
+        assert_eq!(cas_hit.items[0].id, cas_item.id);
+        let cas_loaded = store.get_clip_content(cas_item.id).unwrap().unwrap();
+        assert_eq!(cas_loaded.text.as_deref(), Some(cas_doc.as_str()));
+    }
+
+    #[test]
+    fn migrates_legacy_db_missing_rtf_column() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("maccy-neo-legacy-{ts}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("maccy-neo.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    preview_text TEXT NOT NULL,
+                    text_content TEXT,
+                    html_content TEXT,
+                    blob_hash TEXT,
+                    thumb_path TEXT,
+                    files_json TEXT,
+                    ocr_text TEXT,
+                    title_alias TEXT,
+                    source_app_id TEXT NOT NULL,
+                    source_app_name TEXT NOT NULL,
+                    accent_color INTEGER NOT NULL,
+                    byte_size INTEGER NOT NULL,
+                    use_count INTEGER NOT NULL DEFAULT 1,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    fts_seq INTEGER NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL,
+                    pinyin_full TEXT NOT NULL DEFAULT '',
+                    pinyin_initials TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+        }
+        let mut store = ClipStore::open_in(&dir).unwrap();
+        let item = store
+            .ingest(&RawClipboardPayload {
+                text: Some("migrated rtf".into()),
+                html: None,
+                rtf: Some(br"{\rtf1 migrated}".to_vec()),
+                image_png: None,
+                image_dimensions: None,
+                files: vec![],
+                source_app: ActiveAppInfo::default(),
+                is_concealed: false,
+                is_transient: false,
+                is_auto_generated: false,
+                captured_at_ms: now_millis(),
+            })
+            .unwrap();
+        let content = store.get_clip_content(item.id).unwrap().unwrap();
+        assert_eq!(content.rtf.as_deref(), Some(&br"{\rtf1 migrated}"[..]));
     }
 
     #[test]

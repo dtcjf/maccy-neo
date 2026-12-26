@@ -1,12 +1,15 @@
 use clip_core::ClipKind;
 use pinyin::ToPinyin;
 
+const MAX_FTS_INDEX_CHARS: usize = 24_576;
+const MAX_PINYIN_INDEX_CHARS: usize = 2_048;
+
 /// Separates CJK characters with spaces so SQLite FTS5 `unicode61` indexes every
 /// CJK character cleanly and supports 1-char / multi-char substring matching.
 pub fn space_cjk_for_fts(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 32);
+    let mut out = String::with_capacity(input.len().min(MAX_FTS_INDEX_CHARS * 2) + 32);
     let mut prev_was_space = true;
-    for ch in input.chars().take(4096) {
+    for ch in input.chars().take(MAX_FTS_INDEX_CHARS) {
         if is_cjk(ch) {
             if !prev_was_space {
                 out.push(' ');
@@ -28,7 +31,7 @@ pub fn to_pinyin_index(input: &str) -> (String, String) {
     let mut initials = String::new();
     let mut has_cjk = false;
 
-    for ch in input.chars().take(512) {
+    for ch in input.chars().take(MAX_PINYIN_INDEX_CHARS) {
         if is_cjk(ch) {
             has_cjk = true;
             if let Some(py) = ch.to_pinyin() {
@@ -84,6 +87,7 @@ pub fn parse_search_query(raw: &str) -> ParsedQuery {
                 "color" => Some(ClipKind::Color),
                 "file" | "files" => Some(ClipKind::Files),
                 "html" => Some(ClipKind::Html),
+                "rtf" => Some(ClipKind::Rtf),
                 "text" => Some(ClipKind::Text),
                 _ => None,
             };

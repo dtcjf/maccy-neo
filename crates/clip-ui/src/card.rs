@@ -59,10 +59,16 @@ pub fn render_clip_card(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
-                view.select_index(idx, cx);
+                view.select_index(idx, window, cx);
                 if ev.click_count >= 2 {
                     view.paste_selected(ev.modifiers.shift, window, cx);
                 }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                view.open_context_menu(idx, ev.position, window, cx);
             }),
         )
         // Header bar (Paste signature app-tinted header)
@@ -253,6 +259,21 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                 .language
                 .clone()
                 .unwrap_or_else(|| "Code".to_string());
+            let mut code_block = div()
+                .flex_1()
+                .overflow_hidden()
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(rgb(0xE2E8F0));
+            #[cfg(target_os = "macos")]
+            {
+                code_block = code_block.font_family("Menlo");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                code_block = code_block.font_family("monospace");
+            }
+
             div()
                 .size_full()
                 .rounded(px(6.0))
@@ -269,15 +290,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                         .text_color(rgb(0x38BDF8))
                         .child(SharedString::from(lang)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(rgb(0xE2E8F0))
-                        .child(SharedString::from(compact_lines(&item.preview_text, 6))),
-                )
+                .child(code_block.child(SharedString::from(compact_lines(&item.preview_text, 6))))
                 .into_any_element()
         }
         ClipKind::Files => div()
@@ -336,7 +349,7 @@ fn build_footer_meta(item: &ClipItem) -> String {
                 "图片".into()
             }
         }
-        ClipKind::Color => "色值 · 点击复制".into(),
+        ClipKind::Color => "色值 · 双击回贴".into(),
         ClipKind::Files => {
             let count = item.meta.file_count.unwrap_or(1);
             format!("文件 · {count} 项")
@@ -347,13 +360,16 @@ fn build_footer_meta(item: &ClipItem) -> String {
             format!("{lang} · {lines} 行")
         }
         _ => {
-            let chars = item.meta.char_count.unwrap_or(item.preview_text.chars().count() as u32);
+            let chars = item
+                .meta
+                .char_count
+                .unwrap_or(item.preview_text.chars().count() as u32);
             format!("{} · {chars} 字符", item.kind.label_zh())
         }
     }
 }
 
-fn format_relative_time(ts_ms: i64) -> String {
+pub fn format_relative_time(ts_ms: i64) -> String {
     let diff_sec = ((now_millis() - ts_ms) / 1000).max(0);
     if diff_sec < 60 {
         "刚刚".into()
@@ -366,7 +382,18 @@ fn format_relative_time(ts_ms: i64) -> String {
     }
 }
 
-fn is_light_rgb(rgb_val: u32) -> bool {
+pub fn format_byte_size(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b < 1024.0 {
+        format!("{bytes} B")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{:.2} MB", b / (1024.0 * 1024.0))
+    }
+}
+
+pub fn is_light_rgb(rgb_val: u32) -> bool {
     let r = ((rgb_val >> 16) & 0xFF) as f32;
     let g = ((rgb_val >> 8) & 0xFF) as f32;
     let b = (rgb_val & 0xFF) as f32;
