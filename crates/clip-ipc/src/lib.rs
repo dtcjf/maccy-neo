@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use clip_core::{ClipContent, Pinboard, SearchQuery, SearchResult};
+use clip_core::{
+    AppConfig, CleanupReport, ClipContent, ClipItem, Pinboard, SearchQuery, SearchResult,
+};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -15,9 +17,17 @@ pub enum IpcRequest {
     GetClipContent { id: i64 },
     TouchClip { id: i64 },
     DeleteClip { id: i64 },
+    RenameClip { id: i64, title_alias: Option<String> },
+    EditClipText { id: i64, text: String },
     ListPinboards,
     CreatePinboard { name: String, icon: String, color: u32 },
+    UpdatePinboard { id: i64, name: String, icon: String, color: u32 },
+    DeletePinboard { id: i64 },
     TogglePinboard { clip_id: i64, pinboard_id: i64 },
+    ClearHistory { keep_pinned: bool },
+    GetConfig,
+    UpdateConfig(AppConfig),
+    RunCleanup,
     SetPaused { paused: bool },
     SeedMockData { count: usize },
 }
@@ -33,12 +43,15 @@ pub enum IpcResponse {
         ignored_privacy_count: u64,
     },
     Clips(SearchResult),
+    Clip(Option<Box<ClipItem>>),
     ClipContent(Option<ClipContent>),
     Pinboards(Vec<Pinboard>),
     Pinboard(Pinboard),
     PinnedState {
         pinned: bool,
     },
+    Config(AppConfig),
+    Cleanup(CleanupReport),
     Seeded {
         count: usize,
         elapsed_ms: f64,

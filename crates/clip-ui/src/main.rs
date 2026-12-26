@@ -2,12 +2,17 @@ mod card;
 mod drawer;
 mod quick_look;
 mod search_input;
+mod settings;
+mod syntax;
+mod text_editor;
+mod theme;
 mod tray_hotkey;
 mod window_ctrl;
 
 use anyhow::Result;
 use clap::Parser;
-use clip_ipc::{IpcRequest, send_request};
+use clip_core::AppConfig;
+use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use clip_platform::create_paster;
 use drawer::{DRAWER_HEIGHT, DrawerView};
 use gpui::{
@@ -16,9 +21,11 @@ use gpui::{
 };
 use quick_look::QuickLookView;
 use search_input::SearchInput;
+use settings::SettingsView;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
+use text_editor::EditClipView;
 use tracing::{info, warn};
 use tray_hotkey::{SystemSignal, TrayAndHotkey};
 
@@ -47,6 +54,7 @@ fn main() -> Result<()> {
     let tokio_handle = tokio_rt.handle().clone();
 
     ensure_daemon_running(&tokio_handle);
+    let initial_config = load_initial_config(&tokio_handle);
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -57,11 +65,13 @@ fn main() -> Result<()> {
             SearchInput::bind_keys(cx);
             DrawerView::bind_keys(cx);
             QuickLookView::bind_keys(cx);
+            EditClipView::bind_keys(cx);
+            SettingsView::bind_keys(cx);
 
-            let tray_hotkey = match TrayAndHotkey::init() {
+            let tray_hotkey = match TrayAndHotkey::init(&initial_config.hotkey) {
                 Ok(th) => {
-                    info!("registered global hotkey & system tray");
-                    Some(Rc::new(th))
+                    info!(hotkey = %initial_config.hotkey, "registered global hotkey & system tray");
+                    Some(Rc::new(RefCell::new(th)))
                 }
                 Err(err) => {
                     warn!(?err, "failed to register global hotkey or tray icon");
@@ -70,7 +80,11 @@ fn main() -> Result<()> {
             };
 
             let paster = Rc::new(create_paster());
-            let bounds = window_ctrl::compute_drawer_bounds(cx, DRAWER_HEIGHT);
+            let bounds = window_ctrl::compute_drawer_bounds(
+                cx,
+                DRAWER_HEIGHT,
+                initial_config.dock_position,
+            );
 
             let options = WindowOptions {
                 kind: WindowKind::PopUp,
@@ -91,12 +105,22 @@ fn main() -> Result<()> {
                 let tokio_handle = tokio_handle.clone();
                 let smoke_frames = args.smoke_frames;
                 let drawer_visible = Rc::clone(&drawer_visible);
+                let cfg = initial_config.clone();
+                let th_for_drawer = tray_hotkey.clone();
                 move |window, cx| {
                     if let Some(frames) = smoke_frames {
                         schedule_smoke_exit(window, frames);
                     }
                     cx.new(|cx| {
-                        DrawerView::new(tokio_handle, drawer_visible, smoke_mode, window, cx)
+                        DrawerView::new(
+                            tokio_handle,
+                            cfg,
+                            th_for_drawer,
+                            drawer_visible,
+                            smoke_mode,
+                            window,
+                            cx,
+                        )
                     })
                 }
             });
@@ -131,7 +155,7 @@ fn main() -> Result<()> {
                     cx.background_executor()
                         .timer(Duration::from_millis(30))
                         .await;
-                    let signals = th.poll_signals();
+                    let signals = th.borrow().poll_signals();
                     if signals.is_empty() {
                         continue;
                     }
@@ -139,6 +163,28 @@ fn main() -> Result<()> {
                         for sig in signals {
                             match sig {
                                 SystemSignal::Quit => cx.quit(),
+                                SystemSignal::TogglePause => {
+                                    if let Some(handle) = *handle_cell_poll.borrow() {
+                                        let _ = handle.update(cx, |view, _, cx| {
+                                            view.toggle_pause(cx);
+                                        });
+                                    }
+                                }
+                                SystemSignal::OpenSettings => {
+                                    if let Some(handle) = *handle_cell_poll.borrow() {
+                                        let _ = handle.update(cx, |view, window, cx| {
+                                            view.open_settings_window(Some(window), cx);
+                                        });
+                                        cx.activate(true);
+                                    }
+                                }
+                                SystemSignal::ClearHistory => {
+                                    if let Some(handle) = *handle_cell_poll.borrow() {
+                                        let _ = handle.update(cx, |view, _, cx| {
+                                            view.clear_unpinned_history(cx);
+                                        });
+                                    }
+                                }
                                 SystemSignal::ToggleDrawer => {
                                     let Some(handle) = *handle_cell_poll.borrow() else {
                                         continue;
@@ -151,9 +197,11 @@ fn main() -> Result<()> {
                                         let prev_app = paster_poll.capture_previous_app();
                                         visible_poll.set(true);
                                         let _ = handle.update(cx, |view, window, cx| {
+                                            let dock = view.config().dock_position;
                                             window_ctrl::reposition_drawer_to_cursor_screen(
                                                 window,
                                                 DRAWER_HEIGHT,
+                                                dock,
                                             );
                                             window.activate_window();
                                             view.on_drawer_shown(prev_app.clone(), window, cx);
@@ -170,6 +218,13 @@ fn main() -> Result<()> {
         });
 
     Ok(())
+}
+
+fn load_initial_config(rt: &tokio::runtime::Handle) -> AppConfig {
+    if let Ok(IpcResponse::Config(cfg)) = rt.block_on(send_request(&IpcRequest::GetConfig)) {
+        return cfg;
+    }
+    AppConfig::load_default()
 }
 
 fn schedule_smoke_exit(window: &mut gpui::Window, remaining: u32) {

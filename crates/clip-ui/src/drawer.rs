@@ -1,9 +1,14 @@
-use crate::card::{CARD_GAP, CARD_STRIDE, render_clip_card};
+use crate::card::{CARD_GAP, CARD_STRIDE, format_byte_size, render_clip_card};
 use crate::quick_look::QuickLookView;
 use crate::search_input::{SearchInput, SearchInputEvent};
+use crate::settings::SettingsView;
+use crate::text_editor::EditClipView;
+use crate::theme::ThemePalette;
+use crate::tray_hotkey::{TrayAndHotkey, format_hotkey_label};
 use crate::window_ctrl;
 use clip_core::{
-    ActiveAppInfo, ClipItem, ClipKind, PasteOutcome, PastePayload, Pinboard, SearchQuery,
+    ActiveAppInfo, AppConfig, ClipItem, ClipKind, PasteOutcome, PastePayload, Pinboard,
+    SearchQuery,
 };
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use clip_platform::{AutoPaster, create_paster};
@@ -13,7 +18,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions,
     div, point, prelude::*, px, rgb, rgba,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,7 +27,19 @@ use tracing::{info, warn};
 
 pub const DRAWER_HEIGHT: f32 = 330.0;
 const PAGE_SIZE: usize = 60;
-const CONTEXT_MENU_WIDTH: f32 = 216.0;
+const CONTEXT_MENU_WIDTH: f32 = 224.0;
+
+const PINBOARD_ICONS: &[&str] = &["★", "💻", "📌", "🎨", "🔗", "📝", "⚡", "🔐"];
+const PINBOARD_COLORS: &[u32] = &[
+    0xF59E0B, // amber
+    0x3B82F6, // blue
+    0x10B981, // emerald
+    0x8B5CF6, // violet
+    0xEC4899, // pink
+    0xEF4444, // red
+    0x06B6D4, // cyan
+    0xF97316, // orange
+];
 
 actions!(
     drawer,
@@ -35,6 +52,9 @@ actions!(
         CloseDrawer,
         TogglePinSelected,
         DeleteSelected,
+        RenameSelected,
+        EditSelected,
+        OpenSettingsAction,
         NextPinboard,
         PrevPinboard,
         ToggleQuickLook,
@@ -66,20 +86,44 @@ struct ContextMenuState {
     anchor: Point<Pixels>,
 }
 
+#[derive(Debug, Clone)]
+struct PinboardMenuState {
+    board: Pinboard,
+    anchor: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+enum ActiveModal {
+    PinboardEditor {
+        editing_id: Option<i64>,
+        icon: String,
+        color: u32,
+    },
+    RenameClip {
+        clip_id: i64,
+    },
+}
+
 pub struct DrawerView {
     focus_handle: FocusHandle,
     search_input: Entity<SearchInput>,
+    modal_input: Entity<SearchInput>,
     _search_sub: Subscription,
     _activation_sub: Subscription,
+    _appearance_sub: Subscription,
     scroll_handle: ScrollHandle,
     paster: Arc<dyn AutoPaster>,
     tokio_handle: tokio::runtime::Handle,
+    tray_hotkey: Option<Rc<RefCell<TrayAndHotkey>>>,
 
     drawer_visible: Rc<Cell<bool>>,
     smoke_mode: bool,
     self_handle: Option<WindowHandle<DrawerView>>,
     quick_look_window: Option<WindowHandle<QuickLookView>>,
+    edit_window: Option<WindowHandle<EditClipView>>,
+    settings_window: Option<WindowHandle<SettingsView>>,
 
+    config: AppConfig,
     previous_app: Option<ActiveAppInfo>,
     pinboards: Vec<Pinboard>,
     active_pinboard: Option<i64>,
@@ -97,6 +141,8 @@ pub struct DrawerView {
 
     selected_idx: usize,
     context_menu: Option<ContextMenuState>,
+    pinboard_menu: Option<PinboardMenuState>,
+    active_modal: Option<ActiveModal>,
     status_toast: Option<String>,
 }
 
@@ -123,6 +169,18 @@ impl DrawerView {
             KeyBinding::new("cmd-p", TogglePinSelected, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-p", TogglePinSelected, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-r", RenameSelected, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-r", RenameSelected, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-e", EditSelected, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-e", EditSelected, Some("Drawer")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-,", OpenSettingsAction, Some("Drawer")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-,", OpenSettingsAction, Some("Drawer")),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-backspace", DeleteSelected, Some("Drawer")),
             #[cfg(not(target_os = "macos"))]
@@ -216,8 +274,11 @@ impl DrawerView {
         ]);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tokio_handle: tokio::runtime::Handle,
+        config: AppConfig,
+        tray_hotkey: Option<Rc<RefCell<TrayAndHotkey>>>,
         drawer_visible: Rc<Cell<bool>>,
         smoke_mode: bool,
         window: &mut Window,
@@ -229,20 +290,32 @@ impl DrawerView {
                 cx,
             )
         });
+        let modal_input = cx.new(|cx| SearchInput::new_plain("输入名称…", cx));
+
         let search_sub =
             cx.subscribe_in(&search_input, window, |this, _, event, window, cx| match event {
                 SearchInputEvent::Changed => {
                     this.selected_idx = 0;
                     this.context_menu = None;
+                    this.pinboard_menu = None;
                     this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
                     this.refresh_clips(cx);
                 }
                 SearchInputEvent::ToggleQuickLook => {
-                    this.open_or_toggle_quick_look(window, cx);
+                    if this.active_modal.is_none() {
+                        this.open_or_toggle_quick_look(window, cx);
+                    }
                 }
             });
 
-        // Auto-hide drawer when user clicks outside into another application (unless Quick Look is active).
+        let appearance_sub = window.observe_window_appearance({
+            let view = cx.entity().downgrade();
+            move |_, cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }
+        });
+
+        // Auto-hide drawer when user clicks outside into another application (unless a child window is active).
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if this.smoke_mode || !this.drawer_visible.get() || window.is_window_active() {
                 return;
@@ -259,13 +332,28 @@ impl DrawerView {
                     if drawer_active {
                         return;
                     }
-                    let ql_active = this
-                        .read_with(cx, |view, _| view.quick_look_window)
-                        .ok()
-                        .flatten()
-                        .and_then(|ql| ql.update(cx, |_, w, _| w.is_window_active()).ok())
-                        .unwrap_or(false);
-                    if ql_active {
+                    let child_handles = this
+                        .read_with(cx, |view, _| {
+                            (
+                                view.quick_look_window,
+                                view.edit_window,
+                                view.settings_window,
+                            )
+                        })
+                        .ok();
+                    let child_active = if let Some((ql, edit, settings)) = child_handles {
+                        ql.and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+                            .unwrap_or(false)
+                            || edit
+                                .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+                                .unwrap_or(false)
+                            || settings
+                                .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+                                .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if child_active {
                         return;
                     }
                     let _ = drawer_win_handle.update(cx, |_, drawer_win, cx| {
@@ -286,15 +374,21 @@ impl DrawerView {
         let mut view = Self {
             focus_handle,
             search_input,
+            modal_input,
             _search_sub: search_sub,
             _activation_sub: activation_sub,
+            _appearance_sub: appearance_sub,
             scroll_handle: ScrollHandle::new(),
             paster: Arc::from(create_paster()),
             tokio_handle,
+            tray_hotkey,
             drawer_visible,
             smoke_mode,
             self_handle: None,
             quick_look_window: None,
+            edit_window: None,
+            settings_window: None,
+            config,
             previous_app: None,
             pinboards: Vec::new(),
             active_pinboard: None,
@@ -310,6 +404,8 @@ impl DrawerView {
             query_generation: 0,
             selected_idx: 0,
             context_menu: None,
+            pinboard_menu: None,
+            active_modal: None,
             status_toast: None,
         };
         view.refresh_all(cx);
@@ -320,6 +416,62 @@ impl DrawerView {
         self.self_handle = Some(handle);
     }
 
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn has_active_child_window(&self, cx: &mut App) -> bool {
+        let ql = self
+            .quick_look_window
+            .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+            .unwrap_or(false);
+        let edit = self
+            .edit_window
+            .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+            .unwrap_or(false);
+        let settings = self
+            .settings_window
+            .and_then(|h| h.update(cx, |_, w, _| w.is_window_active()).ok())
+            .unwrap_or(false);
+        ql || edit || settings
+    }
+
+    pub fn apply_config(
+        &mut self,
+        next: AppConfig,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let dock_changed = next.dock_position != self.config.dock_position;
+        let hotkey_changed = !next.hotkey.eq_ignore_ascii_case(&self.config.hotkey);
+        let theme_changed = next.theme != self.config.theme;
+        self.config = next.clone();
+
+        if hotkey_changed
+            && let Some(ref th) = self.tray_hotkey
+            && let Err(err) = th.borrow_mut().update_hotkey(&next.hotkey)
+        {
+            self.status_toast = Some(format!(
+                "热键 {} 注册冲突（可能被其他应用占用）：{err}",
+                format_hotkey_label(&next.hotkey)
+            ));
+        }
+
+        if dock_changed
+            && let Some(win) = window
+        {
+            window_ctrl::reposition_drawer_to_cursor_screen(win, DRAWER_HEIGHT, next.dock_position);
+        }
+
+        if theme_changed
+            && let Some(ql) = self.quick_look_window
+        {
+            let _ = ql.update(cx, |view, _, cx| view.set_theme_mode(next.theme, cx));
+        }
+
+        cx.notify();
+    }
+
     pub fn on_drawer_shown(
         &mut self,
         prev_app: Option<ActiveAppInfo>,
@@ -328,7 +480,10 @@ impl DrawerView {
     ) {
         self.previous_app = prev_app;
         self.close_quick_look(false, None, cx);
+        self.close_edit_window(false, None, cx);
         self.context_menu = None;
+        self.pinboard_menu = None;
+        self.active_modal = None;
         self.status_toast = None;
         self.selected_idx = 0;
         self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -345,7 +500,10 @@ impl DrawerView {
         cx: &mut Context<Self>,
     ) {
         self.close_quick_look(false, None, cx);
+        self.close_edit_window(false, None, cx);
         self.context_menu = None;
+        self.pinboard_menu = None;
+        self.active_modal = None;
         self.drawer_visible.set(false);
         window_ctrl::hide_window_native(window);
         if restore_previous_app {
@@ -367,7 +525,8 @@ impl DrawerView {
                 .spawn(async move {
                     let ping = rt.block_on(send_request(&IpcRequest::Ping));
                     let boards = rt.block_on(send_request(&IpcRequest::ListPinboards));
-                    (ping, boards)
+                    let cfg = rt.block_on(send_request(&IpcRequest::GetConfig));
+                    (ping, boards, cfg)
                 })
                 .await;
 
@@ -391,7 +550,15 @@ impl DrawerView {
                     }
                 }
                 if let Ok(IpcResponse::Pinboards(boards)) = result.1 {
+                    if let Some(active) = view.active_pinboard
+                        && !boards.iter().any(|b| b.id == active)
+                    {
+                        view.active_pinboard = None;
+                    }
                     view.pinboards = boards;
+                }
+                if let Ok(IpcResponse::Config(cfg)) = result.2 {
+                    view.config = cfg;
                 }
                 cx.notify();
             });
@@ -515,6 +682,7 @@ impl DrawerView {
             return;
         }
         self.context_menu = None;
+        self.pinboard_menu = None;
         self.selected_idx = idx.min(self.items.len() - 1);
         self.ensure_selected_visible(window);
         self.maybe_load_more(self.selected_idx, cx);
@@ -523,7 +691,7 @@ impl DrawerView {
     }
 
     pub fn step_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
+        if self.items.is_empty() || self.active_modal.is_some() {
             return;
         }
         let next = if delta < 0 {
@@ -534,6 +702,7 @@ impl DrawerView {
         if next != self.selected_idx {
             self.selected_idx = next;
             self.context_menu = None;
+            self.pinboard_menu = None;
             self.ensure_selected_visible(window);
             self.maybe_load_more(self.selected_idx, cx);
             self.sync_quick_look_item(cx);
@@ -551,6 +720,7 @@ impl DrawerView {
         if idx >= self.items.len() {
             return;
         }
+        self.pinboard_menu = None;
         self.selected_idx = idx;
         self.ensure_selected_visible(window);
         self.sync_quick_look_item(cx);
@@ -567,6 +737,9 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            return;
+        }
         if self.context_menu.is_some() {
             self.context_menu = None;
             cx.notify();
@@ -580,7 +753,7 @@ impl DrawerView {
         let card_x = 18.0 + (self.selected_idx as f32) * CARD_STRIDE - scroll_x + 36.0;
         self.context_menu = Some(ContextMenuState {
             item_idx: self.selected_idx,
-            anchor: point(px(card_x), px(72.0)),
+            anchor: point(px(card_x), px(64.0)),
         });
         cx.notify();
     }
@@ -606,6 +779,12 @@ impl DrawerView {
     }
 
     fn confirm_paste(&mut self, _: &ConfirmPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() {
+            if !self.modal_input.read(cx).is_composing_ime() {
+                self.submit_active_modal(window, cx);
+            }
+            return;
+        }
         if self.search_input.read(cx).is_composing_ime() {
             return;
         }
@@ -618,6 +797,9 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            return;
+        }
         self.paste_selected(true, window, cx);
     }
 
@@ -627,6 +809,9 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            return;
+        }
         self.copy_selected_only(false, window, cx);
     }
 
@@ -637,6 +822,9 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            return;
+        }
         if slot < self.items.len() {
             self.selected_idx = slot;
             self.paste_selected(plain_text, window, cx);
@@ -839,8 +1027,13 @@ impl DrawerView {
     }
 
     fn close_drawer(&mut self, _: &CloseDrawer, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.is_some() {
+        if self.active_modal.is_some() {
+            self.dismiss_modal(window, cx);
+            return;
+        }
+        if self.context_menu.is_some() || self.pinboard_menu.is_some() {
             self.context_menu = None;
+            self.pinboard_menu = None;
             cx.notify();
             return;
         }
@@ -849,6 +1042,385 @@ impl DrawerView {
             return;
         }
         self.hide_drawer(true, window, cx);
+    }
+
+    fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_modal = None;
+        window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn open_create_pinboard_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        let next_idx = self.pinboards.len() % PINBOARD_COLORS.len();
+        self.modal_input
+            .update(cx, |inp, cx| inp.set_text("", window, cx));
+        self.active_modal = Some(ActiveModal::PinboardEditor {
+            editing_id: None,
+            icon: PINBOARD_ICONS[next_idx % PINBOARD_ICONS.len()].to_string(),
+            color: PINBOARD_COLORS[next_idx],
+        });
+        window.focus(&self.modal_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn open_edit_pinboard_modal(
+        &mut self,
+        board: Pinboard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        self.modal_input
+            .update(cx, |inp, cx| inp.set_text(board.name.clone(), window, cx));
+        self.active_modal = Some(ActiveModal::PinboardEditor {
+            editing_id: Some(board.id),
+            icon: board.icon,
+            color: board.color,
+        });
+        window.focus(&self.modal_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn delete_pinboard_by_id(&mut self, board_id: i64, board_name: String, cx: &mut Context<Self>) {
+        self.pinboard_menu = None;
+        let rt = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let resp = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(send_request(&IpcRequest::DeletePinboard { id: board_id }))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match resp {
+                Ok(IpcResponse::Ok) => {
+                    if view.active_pinboard == Some(board_id) {
+                        view.active_pinboard = None;
+                    }
+                    view.status_toast = Some(format!("已删除看板「{board_name}」（历史条目已保留）"));
+                    view.refresh_all(cx);
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    view.status_toast = Some(message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    view.status_toast = Some(format!("删除看板失败：{err}"));
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn rename_selected_action(
+        &mut self,
+        _: &RenameSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_rename_modal(window, cx);
+    }
+
+    fn open_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(self.selected_idx).cloned() else {
+            return;
+        };
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        let initial = item.title_alias.unwrap_or_default();
+        self.modal_input
+            .update(cx, |inp, cx| inp.set_text(initial, window, cx));
+        self.active_modal = Some(ActiveModal::RenameClip { clip_id: item.id });
+        window.focus(&self.modal_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn submit_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.active_modal.clone() else {
+            return;
+        };
+        let input_val = self.modal_input.read(cx).text().trim().to_string();
+        let rt = self.tokio_handle.clone();
+
+        match modal {
+            ActiveModal::PinboardEditor {
+                editing_id,
+                icon,
+                color,
+            } => {
+                if input_val.is_empty() {
+                    self.status_toast = Some("看板名称不能为空".into());
+                    cx.notify();
+                    return;
+                }
+                self.dismiss_modal(window, cx);
+                let req = match editing_id {
+                    Some(id) => IpcRequest::UpdatePinboard {
+                        id,
+                        name: input_val.clone(),
+                        icon,
+                        color,
+                    },
+                    None => IpcRequest::CreatePinboard {
+                        name: input_val.clone(),
+                        icon,
+                        color,
+                    },
+                };
+                cx.spawn(async move |this, cx| {
+                    let resp = cx
+                        .background_executor()
+                        .spawn(async move { rt.block_on(send_request(&req)) })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match resp {
+                        Ok(IpcResponse::Pinboard(board)) => {
+                            view.status_toast = Some(if editing_id.is_some() {
+                                format!("已更新看板「{}」", board.name)
+                            } else {
+                                format!("已新建看板「{}」", board.name)
+                            });
+                            view.refresh_all(cx);
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            view.status_toast = Some(message);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.status_toast = Some(format!("保存看板失败：{err}"));
+                            cx.notify();
+                        }
+                        _ => {}
+                    });
+                })
+                .detach();
+            }
+            ActiveModal::RenameClip { clip_id } => {
+                self.dismiss_modal(window, cx);
+                let title_alias = (!input_val.is_empty()).then_some(input_val);
+                let is_clearing = title_alias.is_none();
+                cx.spawn(async move |this, cx| {
+                    let resp = cx
+                        .background_executor()
+                        .spawn(async move {
+                            rt.block_on(send_request(&IpcRequest::RenameClip {
+                                id: clip_id,
+                                title_alias,
+                            }))
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match resp {
+                        Ok(IpcResponse::Clip(Some(_))) => {
+                            view.status_toast = Some(if is_clearing {
+                                "已清除卡片别名".into()
+                            } else {
+                                "已更新卡片别名（可直接按别名或拼音搜索）".into()
+                            });
+                            view.refresh_clips(cx);
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            view.status_toast = Some(message);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.status_toast = Some(format!("重命名失败：{err}"));
+                            cx.notify();
+                        }
+                        _ => {}
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn edit_selected_action(
+        &mut self,
+        _: &EditSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_edit_clip_window(window, cx);
+    }
+
+    pub fn open_edit_clip_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        let Some(item) = self.items.get(self.selected_idx).cloned() else {
+            return;
+        };
+        if matches!(item.kind, ClipKind::Image | ClipKind::Files) {
+            self.status_toast = Some("图片和文件条目不支持直接编辑文本".into());
+            cx.notify();
+            return;
+        }
+        let Some(drawer_handle) = self.self_handle else {
+            return;
+        };
+        self.close_edit_window(false, None, cx);
+
+        let bounds = window_ctrl::compute_quick_look_bounds(
+            cx,
+            680.0,
+            440.0,
+            DRAWER_HEIGHT,
+            self.config.dock_position,
+        );
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: None,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let tokio_handle = self.tokio_handle.clone();
+        let theme_mode = self.config.theme;
+        let opening = cx.open_window(options, move |edit_win, cx| {
+            cx.new(|cx| EditClipView::new(item, theme_mode, tokio_handle, drawer_handle, edit_win, cx))
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(edit_handle) = opening.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.edit_window = Some(edit_handle);
+                    let _ = edit_handle.update(cx, |_, w, _| w.activate_window());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_edit_window(
+        &mut self,
+        refocus_drawer: bool,
+        drawer_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.edit_window.take() {
+            let _ = handle.update(cx, |_, w, _| {
+                window_ctrl::hide_window_native(w);
+                w.remove_window();
+            });
+        }
+        if refocus_drawer
+            && let Some(win) = drawer_window
+        {
+            win.activate_window();
+            win.focus(&self.search_input.read(cx).focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn on_clip_edited(&mut self, drawer_window: &mut Window, cx: &mut Context<Self>) {
+        self.close_edit_window(true, Some(drawer_window), cx);
+        self.status_toast = Some("已保存正文修改并更新全文索引".into());
+        self.refresh_clips(cx);
+    }
+
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettingsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_window(Some(window), cx);
+    }
+
+    pub fn open_settings_window(&mut self, _window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.pinboard_menu = None;
+        if let Some(existing) = self.settings_window {
+            if existing
+                .update(cx, |_, w, _| w.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.settings_window = None;
+        }
+        let Some(drawer_handle) = self.self_handle else {
+            return;
+        };
+
+        let bounds = window_ctrl::compute_centered_window_bounds(cx, 580.0, 540.0);
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: None,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let cfg = self.config.clone();
+        let rt = self.tokio_handle.clone();
+        let opening = cx.open_window(options, move |win, cx| {
+            cx.new(|cx| SettingsView::new(cfg, rt, drawer_handle, win, cx))
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.settings_window = Some(handle);
+                    let _ = handle.update(cx, |_, w, _| w.activate_window());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_settings_window(
+        &mut self,
+        refocus_drawer: bool,
+        drawer_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, w, _| {
+                window_ctrl::hide_window_native(w);
+                w.remove_window();
+            });
+        }
+        if refocus_drawer
+            && self.drawer_visible.get()
+            && let Some(win) = drawer_window
+        {
+            win.activate_window();
+            win.focus(&self.search_input.read(cx).focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_unpinned_history(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let resp = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(send_request(&IpcRequest::ClearHistory {
+                        keep_pinned: true,
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(IpcResponse::Cleanup(rep)) = resp {
+                    view.status_toast = Some(format!(
+                        "已清空 {} 条非置顶历史（释放 {}）",
+                        rep.deleted_clips,
+                        format_byte_size(rep.freed_bytes as i64)
+                    ));
+                    view.refresh_all(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_pin_selected(
@@ -911,6 +1483,9 @@ impl DrawerView {
     }
 
     fn delete_selected(&mut self, _: &DeleteSelected, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() {
+            return;
+        }
         self.delete_selected_item(cx);
     }
 
@@ -941,6 +1516,7 @@ impl DrawerView {
         self.active_pinboard = board_id;
         self.selected_idx = 0;
         self.context_menu = None;
+        self.pinboard_menu = None;
         self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.refresh_clips(cx);
     }
@@ -973,11 +1549,15 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            return;
+        }
         self.open_or_toggle_quick_look(window, cx);
     }
 
     pub fn open_or_toggle_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.pinboard_menu = None;
         if self.quick_look_window.is_some() {
             self.close_quick_look(true, Some(window), cx);
             return;
@@ -989,7 +1569,13 @@ impl DrawerView {
             return;
         };
 
-        let bounds = window_ctrl::compute_quick_look_bounds(cx, 780.0, 520.0, DRAWER_HEIGHT);
+        let bounds = window_ctrl::compute_quick_look_bounds(
+            cx,
+            780.0,
+            520.0,
+            DRAWER_HEIGHT,
+            self.config.dock_position,
+        );
         let options = WindowOptions {
             kind: WindowKind::PopUp,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1001,8 +1587,11 @@ impl DrawerView {
         };
 
         let tokio_handle = self.tokio_handle.clone();
+        let theme_mode = self.config.theme;
         let opening = cx.open_window(options, move |ql_window, cx| {
-            cx.new(|cx| QuickLookView::new(item, tokio_handle, drawer_handle, ql_window, cx))
+            cx.new(|cx| {
+                QuickLookView::new(item, theme_mode, tokio_handle, drawer_handle, ql_window, cx)
+            })
         });
 
         cx.spawn(async move |this, cx| {
@@ -1062,8 +1651,9 @@ impl DrawerView {
     }
 
     fn on_shelf_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.is_some() {
+        if self.context_menu.is_some() || self.pinboard_menu.is_some() {
             self.context_menu = None;
+            self.pinboard_menu = None;
         }
         let delta = ev.delta.pixel_delta(px(20.0));
         let dx: f32 = if f32::from(delta.x).abs() > 0.1 {
@@ -1082,7 +1672,7 @@ impl DrawerView {
         cx.notify();
     }
 
-    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         let next = !self.daemon_paused;
         let rt = self.tokio_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -1108,6 +1698,7 @@ impl DrawerView {
     fn render_context_menu(
         &self,
         menu: &ContextMenuState,
+        theme: &ThemePalette,
         viewport_w: f32,
         viewport_h: f32,
         cx: &mut Context<Self>,
@@ -1117,10 +1708,12 @@ impl DrawerView {
         let kind = item.kind;
         let pinned_ids = item.pinboard_ids.clone();
         let boards = self.pinboards.clone();
+        let can_edit = !matches!(kind, ClipKind::Image | ClipKind::Files);
 
         let has_extra_action = matches!(kind, ClipKind::Link | ClipKind::Files);
-        let row_count = 4 + usize::from(has_extra_action) + boards.len().min(4) + 1;
-        let est_height = (row_count as f32) * 28.0 + 28.0;
+        let row_count =
+            5 + usize::from(can_edit) + usize::from(has_extra_action) + boards.len().min(3) + 1;
+        let est_height = (row_count as f32) * 26.0 + 26.0;
 
         let raw_x: f32 = menu.anchor.x.into();
         let raw_y: f32 = menu.anchor.y.into();
@@ -1137,11 +1730,11 @@ impl DrawerView {
             .left(px(left_x))
             .top(px(top_y))
             .w(px(CONTEXT_MENU_WIDTH))
-            .py(px(6.0))
+            .py(px(5.0))
             .rounded(px(10.0))
-            .bg(rgb(0x1B202C))
+            .bg(theme.modal_bg)
             .border_1()
-            .border_color(rgba(0xFFFFFF2A))
+            .border_color(theme.drawer_border)
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1152,6 +1745,7 @@ impl DrawerView {
                 "粘贴",
                 "⏎",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.paste_selected(false, w, cx);
@@ -1162,6 +1756,7 @@ impl DrawerView {
                 "粘贴为纯文本",
                 "⇧⏎",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.paste_selected(true, w, cx);
@@ -1172,6 +1767,7 @@ impl DrawerView {
                 "仅复制到剪贴板",
                 "⌘C",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.copy_selected_only(false, w, cx);
@@ -1182,11 +1778,35 @@ impl DrawerView {
                 "快速预览",
                 "Space",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.open_or_toggle_quick_look(w, cx);
                 }),
+            ))
+            .child(menu_row(
+                "ctx-rename",
+                "重命名 / 添加备注",
+                "⌘R",
+                false,
+                theme,
+                cx.listener(|v, _, w, cx| {
+                    v.open_rename_modal(w, cx);
+                }),
             ));
+
+        if can_edit {
+            panel = panel.child(menu_row(
+                "ctx-edit-text",
+                "编辑文本内容",
+                "⌘E",
+                false,
+                theme,
+                cx.listener(|v, _, w, cx| {
+                    v.open_edit_clip_window(w, cx);
+                }),
+            ));
+        }
 
         if kind == ClipKind::Link {
             panel = panel.child(menu_row(
@@ -1194,6 +1814,7 @@ impl DrawerView {
                 "在浏览器中打开",
                 "↗",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.open_selected_link(w, cx);
@@ -1205,6 +1826,7 @@ impl DrawerView {
                 "在 Finder 中显示",
                 "↗",
                 false,
+                theme,
                 cx.listener(|v, _, w, cx| {
                     v.context_menu = None;
                     v.reveal_selected_file(w, cx);
@@ -1213,8 +1835,8 @@ impl DrawerView {
         }
 
         if !boards.is_empty() {
-            panel = panel.child(menu_divider());
-            for board in boards.into_iter().take(4) {
+            panel = panel.child(menu_divider(theme));
+            for board in boards.into_iter().take(3) {
                 let bid = board.id;
                 let bname = board.name.clone();
                 let is_in = pinned_ids.contains(&bid);
@@ -1230,6 +1852,7 @@ impl DrawerView {
                     label,
                     hint,
                     false,
+                    theme,
                     cx.listener(move |v, _, _, cx| {
                         v.context_menu = None;
                         v.toggle_pin_for_board(clip_id, bid, bname.clone(), cx);
@@ -1238,11 +1861,12 @@ impl DrawerView {
             }
         }
 
-        panel = panel.child(menu_divider()).child(menu_row(
+        panel = panel.child(menu_divider(theme)).child(menu_row(
             "ctx-delete",
             "删除此记录",
             "⌘⌫",
             true,
+            theme,
             cx.listener(|v, _, _, cx| {
                 v.context_menu = None;
                 v.delete_selected_item(cx);
@@ -1272,14 +1896,316 @@ impl DrawerView {
                 .into_any_element(),
         )
     }
+
+    fn render_pinboard_menu(
+        &self,
+        menu: &PinboardMenuState,
+        theme: &ThemePalette,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let board = menu.board.clone();
+        let board_for_edit = board.clone();
+        let board_id = board.id;
+        let board_name = board.name.clone();
+        let can_delete = self.pinboards.len() > 1;
+        let left_x = f32::from(menu.anchor.x)
+            .min((viewport_w - 176.0).max(8.0))
+            .max(8.0);
+        let top_y = f32::from(menu.anchor.y).clamp(40.0, 200.0);
+
+        let mut panel = div()
+            .id("pinboard-ctx-menu")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(164.0))
+            .py(px(5.0))
+            .rounded(px(10.0))
+            .bg(theme.modal_bg)
+            .border_1()
+            .border_color(theme.drawer_border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_row(
+                "pb-ctx-edit",
+                "编辑看板…",
+                "",
+                false,
+                theme,
+                cx.listener(move |v, _, w, cx| {
+                    v.open_edit_pinboard_modal(board_for_edit.clone(), w, cx);
+                }),
+            ));
+
+        if can_delete {
+            panel = panel.child(menu_row(
+                "pb-ctx-del",
+                "删除此看板",
+                "",
+                true,
+                theme,
+                cx.listener(move |v, _, _, cx| {
+                    v.delete_pinboard_by_id(board_id, board_name.clone(), cx);
+                }),
+            ));
+        }
+
+        div()
+            .id("pb-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.pinboard_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, _, _, cx| {
+                    v.pinboard_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_active_modal(
+        &self,
+        modal: &ActiveModal,
+        theme: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dialog = match modal {
+            ActiveModal::PinboardEditor {
+                editing_id,
+                icon,
+                color,
+            } => {
+                let title = if editing_id.is_some() {
+                    "编辑置顶看板"
+                } else {
+                    "新建置顶看板"
+                };
+                let cur_icon = icon.clone();
+                let cur_color = *color;
+
+                div()
+                    .w(px(420.0))
+                    .rounded(px(12.0))
+                    .bg(theme.modal_bg)
+                    .border_1()
+                    .border_color(theme.drawer_border)
+                    .shadow_lg()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .child(self.modal_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(PINBOARD_ICONS.iter().enumerate().map(|(i, ic)| {
+                                let active = cur_icon == *ic;
+                                let ic_str = (*ic).to_string();
+                                div()
+                                    .id(("pb-icon", i))
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if active { theme.accent } else { theme.pill_bg })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |v, _, _, cx| {
+                                            if let Some(ActiveModal::PinboardEditor {
+                                                icon, ..
+                                            }) = &mut v.active_modal
+                                            {
+                                                *icon = ic_str.clone();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(*ic)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(PINBOARD_COLORS.iter().enumerate().map(|(i, &col)| {
+                                let active = cur_color == col;
+                                div()
+                                    .id(("pb-col", i))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(999.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(col))
+                                    .border_2()
+                                    .border_color(if active {
+                                        theme.text_primary
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |v, _, _, cx| {
+                                            if let Some(ActiveModal::PinboardEditor {
+                                                color, ..
+                                            }) = &mut v.active_modal
+                                            {
+                                                *color = col;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("modal-cancel")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(theme.pill_bg)
+                                    .text_size(px(12.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, w, cx| v.dismiss_modal(w, cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-submit")
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, w, cx| v.submit_active_modal(w, cx)),
+                                    )
+                                    .child("保存 ⏎"),
+                            ),
+                    )
+            }
+            ActiveModal::RenameClip { .. } => div()
+                .w(px(400.0))
+                .rounded(px(12.0))
+                .bg(theme.modal_bg)
+                .border_1()
+                .border_color(theme.drawer_border)
+                .shadow_lg()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child("重命名卡片 / 添加检索备注"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child("支持按自定义别名和拼音首字母搜索，留空保存可清除别名"),
+                )
+                .child(self.modal_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("rename-cancel")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(theme.pill_bg)
+                                .text_size(px(12.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, w, cx| v.dismiss_modal(w, cx)),
+                                )
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("rename-save")
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, w, cx| v.submit_active_modal(w, cx)),
+                                )
+                                .child("保存 ⏎"),
+                        ),
+                ),
+        };
+
+        div()
+            .id("modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| v.dismiss_modal(w, cx)),
+            )
+            .child(dialog)
+            .into_any_element()
+    }
 }
 
-fn menu_divider() -> impl IntoElement {
-    div()
-        .my(px(4.0))
-        .mx(px(8.0))
-        .h(px(1.0))
-        .bg(rgba(0xFFFFFF18))
+fn menu_divider(theme: &ThemePalette) -> impl IntoElement {
+    div().my(px(4.0)).mx(px(8.0)).h(px(1.0)).bg(theme.divider)
 }
 
 fn menu_row(
@@ -1287,13 +2213,19 @@ fn menu_row(
     label: impl Into<SharedString>,
     shortcut: impl Into<SharedString>,
     danger: bool,
+    theme: &ThemePalette,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hover_bg = if danger {
+        theme.danger_soft
+    } else {
+        theme.accent_soft
+    };
     div()
         .id(id)
         .mx(px(5.0))
         .px(px(9.0))
-        .py(px(5.0))
+        .py(px(4.5))
         .rounded(px(6.0))
         .cursor_pointer()
         .flex()
@@ -1301,20 +2233,22 @@ fn menu_row(
         .justify_between()
         .gap(px(12.0))
         .text_size(px(12.0))
-        .text_color(if danger { rgb(0xF87171) } else { rgb(0xE2E8F0) })
-        .hover(move |s| {
-            s.bg(if danger {
-                rgba(0xEF444430)
-            } else {
-                rgba(0x3B82F644)
-            })
+        .text_color(if danger {
+            theme.danger
+        } else {
+            theme.text_primary
         })
+        .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(div().truncate().child(label.into()))
         .child(
             div()
                 .text_size(px(10.5))
-                .text_color(if danger { rgb(0xFCA5A5) } else { rgb(0x94A3B8) })
+                .text_color(if danger {
+                    theme.danger
+                } else {
+                    theme.text_muted
+                })
                 .flex_none()
                 .child(shortcut.into()),
         )
@@ -1328,11 +2262,16 @@ impl Focusable for DrawerView {
 
 impl Render for DrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::resolve(self.config.theme, window.appearance());
+        self.search_input
+            .update(cx, |inp, _| inp.set_dark_mode(theme.is_dark));
+        self.modal_input
+            .update(cx, |inp, _| inp.set_dark_mode(theme.is_dark));
+
         let viewport_size = window.viewport_size();
         let viewport_w: f32 = f32::from(viewport_size.width).max(600.0);
         let viewport_h: f32 = f32::from(viewport_size.height).max(DRAWER_HEIGHT);
 
-        // Dynamic horizontal virtualization window based on actual monitor viewport width
         let scroll_x: f32 = f32::from(-self.scroll_handle.offset().x).max(0.0);
         let total_items = self.items.len();
         let start_idx = ((scroll_x / CARD_STRIDE).floor() as usize).saturating_sub(2);
@@ -1342,7 +2281,7 @@ impl Render for DrawerView {
         let right_spacer_w = (total_items.saturating_sub(end_idx) as f32) * CARD_STRIDE;
 
         let visible_cards: Vec<_> = (start_idx..end_idx)
-            .map(|idx| render_clip_card(idx, &self.items[idx], idx == self.selected_idx, cx))
+            .map(|idx| render_clip_card(idx, &self.items[idx], idx == self.selected_idx, &theme, cx))
             .collect();
 
         let metrics_text = if self.daemon_connected {
@@ -1366,7 +2305,15 @@ impl Render for DrawerView {
         let context_menu_el = self
             .context_menu
             .as_ref()
-            .and_then(|menu| self.render_context_menu(menu, viewport_w, viewport_h, cx));
+            .and_then(|menu| self.render_context_menu(menu, &theme, viewport_w, viewport_h, cx));
+        let pinboard_menu_el = self
+            .pinboard_menu
+            .as_ref()
+            .map(|menu| self.render_pinboard_menu(menu, &theme, viewport_w, cx));
+        let modal_el = self
+            .active_modal
+            .as_ref()
+            .map(|m| self.render_active_modal(m, &theme, cx));
 
         div()
             .id("maccy-neo-drawer")
@@ -1375,10 +2322,11 @@ impl Render for DrawerView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgba(0x14171FE6))
+            .bg(theme.drawer_bg)
             .border_t_1()
-            .border_color(rgba(0xFFFFFF28))
-            .text_color(rgb(0xF8FAFC))
+            .border_b_1()
+            .border_color(theme.drawer_border)
+            .text_color(theme.text_primary)
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::confirm_paste))
@@ -1387,6 +2335,9 @@ impl Render for DrawerView {
             .on_action(cx.listener(Self::close_drawer))
             .on_action(cx.listener(Self::toggle_pin_selected))
             .on_action(cx.listener(Self::delete_selected))
+            .on_action(cx.listener(Self::rename_selected_action))
+            .on_action(cx.listener(Self::edit_selected_action))
+            .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::next_pinboard))
             .on_action(cx.listener(Self::prev_pinboard))
             .on_action(cx.listener(Self::toggle_quick_look))
@@ -1427,24 +2378,24 @@ impl Render for DrawerView {
             .on_action(
                 cx.listener(|v, _: &PlainQuickPaste9, w, cx| v.quick_paste_slot(8, true, w, cx)),
             )
-            // Top bar: Search + Pinboards + Live Metrics
+            // Top bar: Search + Pinboards + New Pinboard + Live Metrics + Pause + Settings
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .px(px(18.0))
                     .pt(px(12.0))
                     .pb(px(10.0))
                     // Search box
-                    .child(div().w(px(360.0)).flex_none().child(self.search_input.clone()))
-                    // Pinboard tabs
+                    .child(div().w(px(340.0)).flex_none().child(self.search_input.clone()))
+                    // Pinboard tabs + "+" button
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .flex_1()
                             .overflow_hidden()
                             .child(
@@ -1454,16 +2405,17 @@ impl Render for DrawerView {
                                     .py(px(5.0))
                                     .rounded(px(999.0))
                                     .cursor_pointer()
+                                    .flex_none()
                                     .text_size(px(12.5))
                                     .bg(if all_active {
-                                        rgb(0x3B82F6)
+                                        theme.accent
                                     } else {
-                                        rgba(0xFFFFFF14)
+                                        theme.pill_bg
                                     })
                                     .text_color(if all_active {
                                         rgb(0xFFFFFF)
                                     } else {
-                                        rgb(0xCBD5E1)
+                                        theme.text_secondary
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1475,22 +2427,24 @@ impl Render for DrawerView {
                                 let bid = board.id;
                                 let active = self.active_pinboard == Some(bid);
                                 let label = format!("{} {}", board.icon, board.name);
+                                let board_for_menu = board.clone();
                                 div()
                                     .id(("tab-board", bid as usize))
                                     .px(px(12.0))
                                     .py(px(5.0))
                                     .rounded(px(999.0))
                                     .cursor_pointer()
+                                    .flex_none()
                                     .text_size(px(12.5))
                                     .bg(if active {
                                         rgb(board.color)
                                     } else {
-                                        rgba(0xFFFFFF14)
+                                        theme.pill_bg
                                     })
                                     .text_color(if active {
                                         rgb(0xFFFFFF)
                                     } else {
-                                        rgb(0xCBD5E1)
+                                        theme.text_secondary
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1498,20 +2452,54 @@ impl Render for DrawerView {
                                             v.switch_pinboard(Some(bid), cx);
                                         }),
                                     )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |v, ev: &gpui::MouseDownEvent, _, cx| {
+                                            v.context_menu = None;
+                                            v.pinboard_menu = Some(PinboardMenuState {
+                                                board: board_for_menu.clone(),
+                                                anchor: ev.position,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
                                     .child(SharedString::from(label))
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .id("btn-add-pinboard")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(999.0))
+                                    .cursor_pointer()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(theme.pill_bg)
+                                    .hover(|s| s.bg(theme.pill_hover_bg))
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, w, cx| {
+                                            v.open_create_pinboard_modal(w, cx);
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
                     )
                     // Status & quick actions
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .flex_none()
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x94A3B8))
+                                    .text_color(theme.text_muted)
                                     .child(SharedString::from(metrics_text)),
                             )
                             .child(
@@ -1525,7 +2513,12 @@ impl Render for DrawerView {
                                     .bg(if self.daemon_paused {
                                         rgb(0xEF4444)
                                     } else {
-                                        rgba(0xFFFFFF16)
+                                        theme.pill_bg
+                                    })
+                                    .text_color(if self.daemon_paused {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        theme.text_secondary
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1536,6 +2529,25 @@ impl Render for DrawerView {
                                     } else {
                                         "录制中"
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-settings")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(theme.pill_bg)
+                                    .hover(|s| s.bg(theme.pill_hover_bg))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, w, cx| {
+                                            v.open_settings_window(Some(w), cx);
+                                        }),
+                                    )
+                                    .child("⚙"),
                             ),
                     ),
             )
@@ -1558,7 +2570,7 @@ impl Render for DrawerView {
                         el.justify_center().child(
                             div()
                                 .text_size(px(14.0))
-                                .text_color(rgb(0x94A3B8))
+                                .text_color(theme.text_muted)
                                 .child("暂无匹配的剪贴板记录 — 复制任意文本、代码、色值、文件或截图即可实时呈现"),
                         )
                     })
@@ -1576,9 +2588,9 @@ impl Render for DrawerView {
                                 .px(px(16.0))
                                 .py(px(8.0))
                                 .rounded(px(8.0))
-                                .bg(rgba(0xFFFFFF12))
+                                .bg(theme.pill_bg)
                                 .text_size(px(12.0))
-                                .text_color(rgb(0x94A3B8))
+                                .text_color(theme.text_muted)
                                 .child("加载更多…"),
                         )
                     }),
@@ -1592,13 +2604,15 @@ impl Render for DrawerView {
                     .px(px(18.0))
                     .pb(px(8.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(0x64748B))
-                    .child("←/→ 选卡 · Enter 回贴 · ⇧Enter 纯文本 · ⌘C 仅复制 · Space/⌘Y 预览 · 右键/Tab 菜单 · ⌘1-9 秒贴")
+                    .text_color(theme.text_muted)
+                    .child("←/→ 选卡 · ⏎ 粘贴 · ⇧⏎ 纯文本 · ⌘C 复制 · Space 预览 · ⌘R 备注 · ⌘E 编辑 · ⌘, 设置 · 右键菜单")
                     .when_some(self.status_toast.clone(), |el, msg| {
-                        el.child(div().text_color(rgb(0x60A5FA)).child(SharedString::from(msg)))
+                        el.child(div().text_color(theme.accent_text).child(SharedString::from(msg)))
                     }),
             )
-            // Optional floating context menu
+            // Floating overlays (menus + modal)
             .when_some(context_menu_el, |el, menu| el.child(menu))
+            .when_some(pinboard_menu_el, |el, menu| el.child(menu))
+            .when_some(modal_el, |el, modal| el.child(modal))
     }
 }

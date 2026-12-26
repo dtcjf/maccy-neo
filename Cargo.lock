@@ -934,15 +934,19 @@ dependencies = [
  "clip-ipc",
  "clip-platform",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "clip-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "blake3",
+ "directories",
  "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

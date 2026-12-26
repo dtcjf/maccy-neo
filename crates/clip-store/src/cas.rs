@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use image::ImageFormat;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -84,6 +85,63 @@ impl CasStore {
         self.blob_path(hash, "png")
     }
 
+    pub fn remove_blob_by_hash(&self, hash: &str) -> (usize, u64) {
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        for ext in ["zst", "png"] {
+            let p = self.blob_path(hash, ext);
+            let bytes = remove_file_if_exists(&p);
+            if bytes > 0 {
+                removed += 1;
+                freed += bytes;
+            }
+        }
+        (removed, freed)
+    }
+
+    pub fn remove_thumb_path(path: &Path) -> (usize, u64) {
+        let bytes = remove_file_if_exists(path);
+        if bytes > 0 { (1, bytes) } else { (0, 0) }
+    }
+
+    /// Sweeps `blobs/` and `thumbs/` and removes files no longer referenced by any live clip.
+    /// Returns `(removed_blobs, removed_thumbs, freed_bytes)`.
+    pub fn gc_unreferenced(
+        &self,
+        live_blob_hashes: &HashSet<String>,
+        live_thumb_paths: &HashSet<PathBuf>,
+    ) -> (usize, usize, u64) {
+        let mut removed_blobs = 0usize;
+        let mut removed_thumbs = 0usize;
+        let mut freed = 0u64;
+
+        for path in walk_files(&self.blobs_dir) {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if !live_blob_hashes.contains(stem) {
+                let bytes = remove_file_if_exists(&path);
+                if bytes > 0 {
+                    removed_blobs += 1;
+                    freed += bytes;
+                }
+            }
+        }
+
+        for path in walk_files(&self.thumbs_dir) {
+            if !live_thumb_paths.contains(&path) {
+                let bytes = remove_file_if_exists(&path);
+                if bytes > 0 {
+                    removed_thumbs += 1;
+                    freed += bytes;
+                }
+            }
+        }
+
+        (removed_blobs, removed_thumbs, freed)
+    }
+
     fn blob_path(&self, hash: &str, ext: &str) -> PathBuf {
         let prefix = &hash[..2.min(hash.len())];
         self.blobs_dir.join(prefix).join(format!("{hash}.{ext}"))
@@ -93,4 +151,32 @@ impl CasStore {
         let prefix = &hash[..2.min(hash.len())];
         self.thumbs_dir.join(prefix).join(format!("{hash}.{ext}"))
     }
+}
+
+fn remove_file_if_exists(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    let size = meta.len();
+    if fs::remove_file(path).is_ok() {
+        size
+    } else {
+        0
+    }
+}
+
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
 }

@@ -11,3 +11,4 @@ clip-core = { path = "../clip-core" }
 clip-ipc = { path = "../clip-ipc" }
 clip-platform = { path = "../clip-platform" }
 tokio.workspace = true
+toml.workspace = true

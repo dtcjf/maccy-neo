@@ -1,13 +1,15 @@
 use anyhow::Result;
 use clap::Parser;
-use clip_core::{PrivacyConfig, should_ignore};
+use clip_core::{AppConfig, ClipKind, PrivacyConfig, should_ignore};
 use clip_ipc::{IpcRequest, IpcResponse, default_endpoint_path, read_frame, write_frame};
-use clip_platform::{create_watcher, current_process_rss_kb};
+use clip_platform::{create_watcher, current_process_rss_kb, extract_app_icon_and_color};
 use clip_store::ClipStore;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
@@ -19,12 +21,19 @@ struct Args {
     /// Custom IPC socket path (Unix)
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Custom config.toml path
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 struct DaemonState {
     store: Mutex<ClipStore>,
+    config_path: PathBuf,
+    config: RwLock<AppConfig>,
+    privacy: RwLock<PrivacyConfig>,
     paused: AtomicBool,
     ignored_privacy_count: AtomicU64,
+    link_tx: mpsc::UnboundedSender<(i64, String)>,
 }
 
 fn main() -> Result<()> {
@@ -36,29 +45,40 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let config_path = args.config.unwrap_or_else(AppConfig::default_path);
+    let config = AppConfig::load_from(&config_path);
+    let privacy = config.to_privacy_config();
+
     let store = match args.data_dir {
         Some(dir) => ClipStore::open_in(&dir)?,
         None => ClipStore::open_default()?,
     };
     info!(
         data_dir = %store.data_dir().display(),
+        config_path = %config_path.display(),
         clips = store.total_clips().unwrap_or(0),
         rss_kb = current_process_rss_kb(),
         "clipd initialized"
     );
 
+    let (link_tx, mut link_rx) = mpsc::unbounded_channel::<(i64, String)>();
+
     let state = Arc::new(DaemonState {
         store: Mutex::new(store),
+        config_path,
+        config: RwLock::new(config),
+        privacy: RwLock::new(privacy),
         paused: AtomicBool::new(false),
         ignored_privacy_count: AtomicU64::new(0),
+        link_tx,
     });
 
     let running = Arc::new(AtomicBool::new(true));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    // Run Tokio IPC server on a background thread so the main thread stays free to
-    // drive the platform clipboard watcher (required on macOS for CFRunLoopGetMain(),
-    // which refreshes AppKit's cached NSWorkspace.frontmostApplication).
+    // Run Tokio IPC server + background retention GC + async link title fetcher on a background
+    // thread so the main thread stays free to drive the platform clipboard watcher (required on
+    // macOS for CFRunLoopGetMain(), which refreshes AppKit's cached NSWorkspace.frontmostApplication).
     let ipc_state = Arc::clone(&state);
     let ipc_running = Arc::clone(&running);
     let ipc_socket = args.socket;
@@ -72,6 +92,64 @@ fn main() -> Result<()> {
 
             let ipc_running_inner = Arc::clone(&ipc_running);
             let res = rt.block_on(async move {
+                // Background periodic retention cleanup & CAS GC (startup + every 30 min)
+                let gc_state = Arc::clone(&ipc_state);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    loop {
+                        let (days, max_items) = gc_state
+                            .config
+                            .read()
+                            .map(|c| (c.retention_days, c.max_history_items))
+                            .unwrap_or((30, 5000));
+                        if (days > 0 || max_items > 0)
+                            && let Ok(mut store) = gc_state.store.lock()
+                        {
+                            match store.enforce_retention(days, max_items) {
+                                Ok(rep)
+                                    if rep.deleted_clips > 0
+                                        || rep.removed_blobs > 0
+                                        || rep.removed_thumbs > 0 =>
+                                {
+                                    info!(
+                                        deleted = rep.deleted_clips,
+                                        blobs = rep.removed_blobs,
+                                        thumbs = rep.removed_thumbs,
+                                        freed_bytes = rep.freed_bytes,
+                                        "periodic retention & CAS GC completed"
+                                    );
+                                }
+                                Err(err) => warn!(?err, "periodic retention cleanup failed"),
+                                _ => {}
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+                    }
+                });
+
+                // Background async webpage title fetcher for newly copied links
+                let link_state = Arc::clone(&ipc_state);
+                tokio::spawn(async move {
+                    while let Some((clip_id, url)) = link_rx.recv().await {
+                        let enabled = link_state
+                            .config
+                            .read()
+                            .map(|c| c.fetch_link_metadata)
+                            .unwrap_or(true);
+                        if !enabled || !is_safe_public_url(&url) {
+                            continue;
+                        }
+                        let st = Arc::clone(&link_state);
+                        tokio::spawn(async move {
+                            if let Some(title) = fetch_url_title(&url).await
+                                && let Ok(mut store) = st.store.lock()
+                            {
+                                let _ = store.update_link_title(clip_id, &title);
+                            }
+                        });
+                    }
+                });
+
                 #[cfg(unix)]
                 {
                     run_unix_ipc(
@@ -109,7 +187,6 @@ fn main() -> Result<()> {
 }
 
 fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
-    let privacy = PrivacyConfig::default();
     let mut watcher = match create_watcher() {
         Ok(w) => w,
         Err(err) => {
@@ -117,13 +194,20 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
             return;
         }
     };
+    let mut icon_color_cache: HashMap<String, Option<u32>> = HashMap::new();
+
     while running.load(Ordering::Relaxed) {
         match watcher.poll_or_wait(Duration::from_millis(500)) {
-            Ok(Some(payload)) => {
+            Ok(Some(mut payload)) => {
                 if state.paused.load(Ordering::Relaxed) {
                     continue;
                 }
-                if let Some(reason) = should_ignore(&payload, &privacy) {
+                let rejected = state
+                    .privacy
+                    .read()
+                    .ok()
+                    .and_then(|cfg| should_ignore(&payload, &cfg));
+                if let Some(reason) = rejected {
                     if !matches!(reason, clip_core::PrivacyRejection::EmptyPayload) {
                         state.ignored_privacy_count.fetch_add(1, Ordering::Relaxed);
                         info!(
@@ -134,6 +218,29 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
                     }
                     continue;
                 }
+
+                // Extract & cache real OS app icon + dominant color once per app_id.
+                let app_id = payload.source_app.app_id.clone();
+                if !app_id.is_empty() && app_id != "unknown" {
+                    let cached_color = if let Some(&c) = icon_color_cache.get(&app_id) {
+                        c
+                    } else {
+                        let dest_path = state
+                            .store
+                            .lock()
+                            .ok()
+                            .map(|s| s.app_icon_path_for(&app_id));
+                        let extracted = dest_path
+                            .and_then(|p| extract_app_icon_and_color(&app_id, &p));
+                        icon_color_cache.insert(app_id, extracted);
+                        extracted
+                    };
+                    if let Some(rgb) = cached_color {
+                        payload.source_app.accent_color = rgb;
+                    }
+                }
+
+                let link_candidate = payload.text.clone();
                 if let Ok(mut store) = state.store.lock() {
                     match store.ingest(&payload) {
                         Ok(item) => {
@@ -144,6 +251,12 @@ fn run_clipboard_watcher(state: Arc<DaemonState>, running: Arc<AtomicBool>) {
                                 bytes = item.byte_size,
                                 "captured clipboard item"
                             );
+                            if item.kind == ClipKind::Link
+                                && item.meta.link_title.is_none()
+                                && let Some(url) = link_candidate
+                            {
+                                let _ = state.link_tx.send((item.id, url.trim().to_string()));
+                            }
                         }
                         Err(err) => warn!(?err, "failed to ingest clipboard item"),
                     }
@@ -322,6 +435,28 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 message: e.to_string(),
             },
         },
+        IpcRequest::RenameClip { id, title_alias } => match state.store.lock() {
+            Ok(mut store) => match store.rename_clip(id, title_alias.as_deref()) {
+                Ok(item) => IpcResponse::Clip(item.map(Box::new)),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::EditClipText { id, text } => match state.store.lock() {
+            Ok(mut store) => match store.edit_clip_text(id, &text) {
+                Ok(item) => IpcResponse::Clip(item.map(Box::new)),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::ListPinboards => match state.store.lock() {
             Ok(store) => match store.list_pinboards() {
                 Ok(boards) => IpcResponse::Pinboards(boards),
@@ -344,6 +479,33 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 message: e.to_string(),
             },
         },
+        IpcRequest::UpdatePinboard {
+            id,
+            name,
+            icon,
+            color,
+        } => match state.store.lock() {
+            Ok(store) => match store.update_pinboard(id, &name, &icon, color) {
+                Ok(board) => IpcResponse::Pinboard(board),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::DeletePinboard { id } => match state.store.lock() {
+            Ok(store) => match store.delete_pinboard(id) {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::TogglePinboard {
             clip_id,
             pinboard_id,
@@ -358,6 +520,56 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 message: e.to_string(),
             },
         },
+        IpcRequest::ClearHistory { keep_pinned } => match state.store.lock() {
+            Ok(mut store) => match store.clear_history(keep_pinned) {
+                Ok(report) => IpcResponse::Cleanup(report),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::GetConfig => match state.config.read() {
+            Ok(cfg) => IpcResponse::Config(cfg.clone()),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::UpdateConfig(new_cfg) => {
+            if let Err(err) = new_cfg.save_to(&state.config_path) {
+                return IpcResponse::Error {
+                    message: format!("保存配置文件失败：{err}"),
+                };
+            }
+            let new_privacy = new_cfg.to_privacy_config();
+            if let Ok(mut cfg) = state.config.write() {
+                *cfg = new_cfg.clone();
+            }
+            if let Ok(mut priv_cfg) = state.privacy.write() {
+                *priv_cfg = new_privacy;
+            }
+            IpcResponse::Config(new_cfg)
+        }
+        IpcRequest::RunCleanup => {
+            let (days, max_items) = state
+                .config
+                .read()
+                .map(|c| (c.retention_days, c.max_history_items))
+                .unwrap_or((30, 5000));
+            match state.store.lock() {
+                Ok(mut store) => match store.enforce_retention(days, max_items) {
+                    Ok(report) => IpcResponse::Cleanup(report),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::SetPaused { paused } => {
             state.paused.store(paused, Ordering::Relaxed);
             IpcResponse::Ok
@@ -373,5 +585,152 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 message: e.to_string(),
             },
         },
+    }
+}
+
+fn is_safe_public_url(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.starts_with('[')
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
+        && (ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
+    {
+        return false;
+    }
+    true
+}
+
+async fn fetch_url_title(url: &str) -> Option<String> {
+    let url_owned = url.to_string();
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(curl_bin)
+            .args([
+                "-sSL",
+                "--max-time",
+                "4",
+                "--connect-timeout",
+                "2",
+                "--range",
+                "0-65535",
+                "-A",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "--",
+                &url_owned,
+            ])
+            .output()
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    extract_html_title(&body)
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open_pos = lower.find("<title")?;
+    let after_open = &html[open_pos..];
+    let gt_rel = after_open.find('>')?;
+    let content_start = open_pos + gt_rel + 1;
+    let close_rel = lower[content_start..].find("</title>")?;
+    let raw_title = &html[content_start..content_start + close_rel];
+
+    let decoded = decode_html_entities(raw_title);
+    let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(120).collect();
+    Some(truncated)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(semi) = rest.find(';')
+            && semi <= 10
+        {
+            let entity = &rest[1..semi];
+            let replacement = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" => Some("'".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                s if s.starts_with('#') => s[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(rep) = replacement {
+                out.push_str(&rep);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_html_titles_and_filters_private_urls() {
+        let html = r#"<html><head><TITLE lang="zh">  GitHub &amp; Rust &#8212; Maccy-Neo  </title></head></html>"#;
+        assert_eq!(
+            extract_html_title(html).as_deref(),
+            Some("GitHub & Rust — Maccy-Neo")
+        );
+
+        assert!(is_safe_public_url("https://github.com/dtcjf/maccy-neo"));
+        assert!(!is_safe_public_url("http://localhost:8080/secret"));
+        assert!(!is_safe_public_url("http://127.0.0.1:3000/admin"));
+        assert!(!is_safe_public_url("http://192.168.1.1/"));
+        assert!(!is_safe_public_url("file:///etc/passwd"));
     }
 }

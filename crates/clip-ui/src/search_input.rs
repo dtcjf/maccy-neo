@@ -38,6 +38,9 @@ pub struct SearchInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    show_search_icon: bool,
+    space_triggers_quick_look: bool,
+    dark_mode: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -84,6 +87,9 @@ impl SearchInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder: placeholder.into(),
+            show_search_icon: true,
+            space_triggers_quick_look: true,
+            dark_mode: true,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -91,6 +97,30 @@ impl SearchInput {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    pub fn new_plain(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self {
+            show_search_icon: false,
+            space_triggers_quick_look: false,
+            ..Self::new(placeholder, cx)
+        }
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        self.dark_mode = dark;
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>, window: &Window, cx: &mut Context<Self>) {
+        let s = text.into();
+        let len = s.len();
+        self.content = s.into();
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -201,7 +231,7 @@ impl SearchInput {
     }
 
     fn space_key(&mut self, _: &SpaceKey, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() && !self.is_composing_ime() {
+        if self.space_triggers_quick_look && self.content.is_empty() && !self.is_composing_ime() {
             cx.emit(SearchInputEvent::ToggleQuickLook);
         } else {
             self.replace_text_in_range(None, " ", window, cx);
@@ -576,7 +606,12 @@ impl Element for SearchTextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 1., 0.42))
+            let ph_col = if input.dark_mode {
+                hsla(0., 0., 1., 0.42)
+            } else {
+                hsla(0., 0., 0.1, 0.45)
+            };
+            (input.placeholder.clone(), ph_col)
         } else {
             (content, style.color)
         };
@@ -703,6 +738,22 @@ impl Focusable for SearchInput {
 
 impl Render for SearchInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (bg_col, border_col, text_col, icon_col) = if self.dark_mode {
+            (
+                rgba(0xFFFFFF18),
+                rgba(0xFFFFFF2A),
+                rgb(0xF8FAFC),
+                rgba(0xE2E8F099),
+            )
+        } else {
+            (
+                rgba(0x0F172A0E),
+                rgba(0x0F172A24),
+                rgb(0x0F172A),
+                rgba(0x33415599),
+            )
+        };
+
         div()
             .flex()
             .items_center()
@@ -710,9 +761,9 @@ impl Render for SearchInput {
             .h(px(32.0))
             .px(px(10.0))
             .rounded(px(8.0))
-            .bg(rgba(0xFFFFFF18))
+            .bg(bg_col)
             .border_1()
-            .border_color(rgba(0xFFFFFF2A))
+            .border_color(border_col)
             .key_context("SearchInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -735,14 +786,16 @@ impl Render for SearchInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .text_size(px(13.5))
             .line_height(px(20.0))
-            .text_color(rgb(0xF8FAFC))
-            .child(
-                div()
-                    .mr(px(8.0))
-                    .text_color(rgba(0xE2E8F099))
-                    .text_size(px(13.0))
-                    .child("🔍"),
-            )
+            .text_color(text_col)
+            .when(self.show_search_icon, |el| {
+                el.child(
+                    div()
+                        .mr(px(8.0))
+                        .text_color(icon_col)
+                        .text_size(px(13.0))
+                        .child("🔍"),
+                )
+            })
             .child(div().flex_1().overflow_hidden().child(SearchTextElement {
                 input: cx.entity().clone(),
             }))

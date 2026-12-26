@@ -1,9 +1,15 @@
+use clip_core::DockPosition;
 use gpui::{App, Bounds, Pixels, Window, point, px, size};
 
-pub fn compute_drawer_bounds(cx: &App, drawer_height: f32) -> Bounds<Pixels> {
+pub fn compute_drawer_bounds(
+    cx: &App,
+    drawer_height: f32,
+    dock_position: DockPosition,
+) -> Bounds<Pixels> {
+    let dock_top = dock_position == DockPosition::Top;
     #[cfg(target_os = "macos")]
     if let Some((x, y, w, h)) =
-        clip_platform::macos::cursor_screen_drawer_bounds_gpui(drawer_height as f64)
+        clip_platform::macos::cursor_screen_drawer_bounds_gpui(drawer_height as f64, dock_top)
     {
         return Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
     }
@@ -11,11 +17,15 @@ pub fn compute_drawer_bounds(cx: &App, drawer_height: f32) -> Bounds<Pixels> {
     if let Some(display) = cx.primary_display() {
         let db = display.bounds();
         let h = px(drawer_height);
-        let y = db.origin.y + db.size.height - h;
+        let y = if dock_top {
+            db.origin.y
+        } else {
+            db.origin.y + db.size.height - h
+        };
         return Bounds::new(point(db.origin.x, y), size(db.size.width, h));
     }
     Bounds::new(
-        point(px(0.0), px(600.0)),
+        point(px(0.0), px(if dock_top { 28.0 } else { 600.0 })),
         size(px(1440.0), px(drawer_height)),
     )
 }
@@ -25,16 +35,47 @@ pub fn compute_quick_look_bounds(
     preferred_width: f32,
     preferred_height: f32,
     drawer_height: f32,
+    dock_position: DockPosition,
 ) -> Bounds<Pixels> {
+    let dock_top = dock_position == DockPosition::Top;
     #[cfg(target_os = "macos")]
     if let Some((x, y, w, h)) = clip_platform::macos::cursor_screen_centered_bounds_gpui(
         preferred_width as f64,
         preferred_height as f64,
         drawer_height as f64,
+        dock_top,
     ) {
         return Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
     }
 
+    compute_centered_fallback(cx, preferred_width, preferred_height, drawer_height, dock_top)
+}
+
+pub fn compute_centered_window_bounds(
+    cx: &App,
+    preferred_width: f32,
+    preferred_height: f32,
+) -> Bounds<Pixels> {
+    #[cfg(target_os = "macos")]
+    if let Some((x, y, w, h)) = clip_platform::macos::cursor_screen_centered_bounds_gpui(
+        preferred_width as f64,
+        preferred_height as f64,
+        0.0,
+        false,
+    ) {
+        return Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    }
+
+    compute_centered_fallback(cx, preferred_width, preferred_height, 0.0, false)
+}
+
+fn compute_centered_fallback(
+    cx: &App,
+    preferred_width: f32,
+    preferred_height: f32,
+    drawer_height: f32,
+    dock_top: bool,
+) -> Bounds<Pixels> {
     if let Some(display) = cx.primary_display() {
         let db = display.bounds();
         let db_w: f32 = db.size.width.into();
@@ -45,7 +86,11 @@ pub fn compute_quick_look_bounds(
         let avail_h = (db_h - drawer_height - 80.0).max(260.0);
         let h = preferred_height.min(avail_h);
         let x = db_x + (db_w - w) / 2.0;
-        let y = db_y + ((db_h - drawer_height) - h) / 2.0;
+        let y = if dock_top {
+            db_y + drawer_height + ((db_h - drawer_height) - h) / 2.0
+        } else {
+            db_y + ((db_h - drawer_height) - h) / 2.0
+        };
         return Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
     }
     Bounds::new(
@@ -54,7 +99,11 @@ pub fn compute_quick_look_bounds(
     )
 }
 
-pub fn reposition_drawer_to_cursor_screen(window: &Window, drawer_height: f32) {
+pub fn reposition_drawer_to_cursor_screen(
+    window: &Window,
+    drawer_height: f32,
+    dock_position: DockPosition,
+) {
     #[cfg(target_os = "macos")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -62,16 +111,17 @@ pub fn reposition_drawer_to_cursor_screen(window: &Window, drawer_height: f32) {
             && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
         {
             unsafe {
-                clip_platform::macos::reposition_window_to_cursor_screen_bottom(
+                clip_platform::macos::reposition_window_to_cursor_screen(
                     appkit.ns_view.as_ptr(),
                     drawer_height as f64,
+                    dock_position == DockPosition::Top,
                 );
             }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (window, drawer_height);
+        let _ = (window, drawer_height, dock_position);
     }
 }
 

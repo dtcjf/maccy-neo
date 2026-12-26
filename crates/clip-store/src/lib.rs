@@ -1,18 +1,19 @@
 pub mod cas;
 pub mod search;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cas::CasStore;
 use clip_core::{
-    ActiveAppInfo, ClipContent, ClipItem, ClipKind, ClipMeta, RawClipboardPayload, SearchQuery,
-    SearchResult, classify_text, compute_content_hash, now_millis, Pinboard,
+    ActiveAppInfo, CleanupReport, ClipContent, ClipItem, ClipKind, ClipMeta, Pinboard,
+    RawClipboardPayload, SearchQuery, SearchResult, classify_text, compute_content_hash,
+    now_millis,
 };
 use directories::ProjectDirs;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rusqlite::{Connection, OptionalExtension, params};
 use search::{build_fts_match_expr, parse_search_query, space_cjk_for_fts, to_pinyin_index};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -24,6 +25,7 @@ pub struct ClipStore {
     conn: Connection,
     cas: CasStore,
     data_dir: PathBuf,
+    app_icons_dir: PathBuf,
     next_fts_seq: i64,
     cached_total_clips: usize,
 }
@@ -50,6 +52,8 @@ impl ClipStore {
             .context("initialize sqlite schema")?;
         migrate_schema(&conn)?;
         let cas = CasStore::open(data_dir)?;
+        let app_icons_dir = data_dir.join("app_icons");
+        let _ = fs::create_dir_all(&app_icons_dir);
         let next_fts_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(fts_seq), 0) + 1 FROM clips", [], |r| r.get(0))
             .unwrap_or(1);
@@ -61,6 +65,7 @@ impl ClipStore {
             conn,
             cas,
             data_dir: data_dir.to_path_buf(),
+            app_icons_dir,
             next_fts_seq,
             cached_total_clips: cached_total_clips as usize,
         };
@@ -70,6 +75,24 @@ impl ClipStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn app_icons_dir(&self) -> &Path {
+        &self.app_icons_dir
+    }
+
+    /// Deterministic cached PNG path for an application's extracted icon.
+    pub fn app_icon_path_for(&self, app_id: &str) -> PathBuf {
+        let key = blake3::hash(app_id.to_ascii_lowercase().as_bytes()).to_hex();
+        self.app_icons_dir.join(format!("{}.png", &key[..16]))
+    }
+
+    fn resolve_existing_app_icon(&self, app_id: &str) -> Option<String> {
+        if app_id.is_empty() || app_id == "unknown" {
+            return None;
+        }
+        let path = self.app_icon_path_for(app_id);
+        path.exists().then(|| path.to_string_lossy().to_string())
     }
 
     fn ensure_default_pinboard(&self) -> Result<()> {
@@ -345,6 +368,7 @@ impl ClipStore {
             .optional()?;
         if let Some(ref mut clip) = item {
             clip.pinboard_ids = self.pinboard_ids_for_clip(clip.id)?;
+            clip.source_app_icon = self.resolve_existing_app_icon(&clip.source_app_id);
         }
         Ok(item)
     }
@@ -428,21 +452,507 @@ impl ClipStore {
     }
 
     pub fn delete_clip(&mut self, id: i64) -> Result<()> {
-        let old_seq: Option<i64> = self
+        type DeleteMeta = (i64, Option<String>, Option<String>, Option<String>);
+        let meta: Option<DeleteMeta> = self
             .conn
-            .query_row("SELECT fts_seq FROM clips WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT fts_seq, blob_hash, rtf_blob_hash, thumb_path FROM clips WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?;
         let deleted = self
             .conn
             .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
-        if let Some(seq) = old_seq {
+        if let Some((seq, blob_hash, rtf_blob_hash, thumb_path)) = meta {
             self.conn
                 .execute("DELETE FROM clips_fts WHERE rowid = ?1", params![-seq])?;
+            for hash in [blob_hash, rtf_blob_hash].into_iter().flatten() {
+                if !self.is_blob_hash_referenced(&hash)? {
+                    let _ = self.cas.remove_blob_by_hash(&hash);
+                }
+            }
+            if let Some(tpath) = thumb_path
+                && !self.is_thumb_path_referenced(&tpath)?
+            {
+                let _ = CasStore::remove_thumb_path(Path::new(&tpath));
+            }
         }
         if deleted > 0 {
             self.cached_total_clips = self.cached_total_clips.saturating_sub(1);
         }
         Ok(())
+    }
+
+    pub fn rename_clip(&mut self, id: i64, title_alias: Option<&str>) -> Result<Option<ClipItem>> {
+        let cleaned = title_alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        type RowInfo = (i64, String, String, String, String, String, String);
+        let row: Option<RowInfo> = self
+            .conn
+            .query_row(
+                "SELECT fts_seq, kind, preview_text, COALESCE(text_content, preview_text),
+                        COALESCE(ocr_text, ''), source_app_name, meta_json
+                 FROM clips WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((fts_seq, kind_str, _preview, body_text, ocr_text, app_name, meta_json)) = row
+        else {
+            return Ok(None);
+        };
+
+        let meta: ClipMeta = serde_json::from_str(&meta_json).unwrap_or_default();
+        let combined_for_pinyin = compose_searchable_text(
+            &body_text,
+            cleaned.as_deref(),
+            meta.link_title.as_deref(),
+        );
+        let (pinyin_full, pinyin_initials) = to_pinyin_index(&combined_for_pinyin);
+        let spaced_body = space_cjk_for_fts(&compose_searchable_text(
+            &body_text,
+            None,
+            meta.link_title.as_deref(),
+        ));
+        let spaced_alias = cleaned
+            .as_deref()
+            .map(space_cjk_for_fts)
+            .unwrap_or_default();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE clips SET title_alias = ?1, pinyin_full = ?2, pinyin_initials = ?3 WHERE id = ?4",
+            params![cleaned, pinyin_full, pinyin_initials, id],
+        )?;
+        tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![-fts_seq])?;
+        tx.execute(
+            "INSERT INTO clips_fts (
+                rowid, clip_id, kind_token, spaced_text, title_alias, ocr_text, source_app_name, pinyin_full, pinyin_initials
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                -fts_seq,
+                id,
+                format!("k_{kind_str}"),
+                spaced_body,
+                spaced_alias,
+                ocr_text,
+                app_name,
+                pinyin_full,
+                pinyin_initials,
+            ],
+        )?;
+        tx.commit()?;
+        self.get_clip_item(id)
+    }
+
+    pub fn edit_clip_text(&mut self, id: i64, new_text: &str) -> Result<Option<ClipItem>> {
+        if new_text.trim().is_empty() {
+            bail!("编辑内容不能为空");
+        }
+
+        type ExistingMeta = (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        );
+        let existing: Option<ExistingMeta> = self
+            .conn
+            .query_row(
+                "SELECT fts_seq, kind, blob_hash, rtf_blob_hash, title_alias, COALESCE(ocr_text, ''), source_app_name
+                 FROM clips WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((old_seq, old_kind_str, old_blob, old_rtf_blob, title_alias, ocr_text, app_name)) =
+            existing
+        else {
+            return Ok(None);
+        };
+
+        let old_kind = ClipKind::from_db_str(&old_kind_str);
+        if matches!(old_kind, ClipKind::Image | ClipKind::Files) {
+            bail!("图片或文件卡片不支持直接编辑正文");
+        }
+
+        let (kind, meta) = classify_text(new_text);
+        let content_hash = compute_content_hash(kind, Some(new_text), None, &[]);
+        let dup_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM clips WHERE content_hash = ?1 AND id != ?2",
+                params![content_hash, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if dup_id.is_some() {
+            bail!("历史中已存在内容完全相同的记录");
+        }
+
+        let preview = truncate_preview(new_text, PREVIEW_CHAR_LIMIT);
+        let (inline_text, new_blob_hash) = if new_text.len() <= INLINE_TEXT_LIMIT {
+            (Some(new_text.to_string()), None)
+        } else {
+            let bhash = self.cas.put_compressed_blob(new_text.as_bytes())?;
+            (None, Some(bhash))
+        };
+
+        let combined = compose_searchable_text(new_text, title_alias.as_deref(), None);
+        let (pinyin_full, pinyin_initials) = to_pinyin_index(&combined);
+        let spaced_body = space_cjk_for_fts(new_text);
+        let spaced_alias = title_alias
+            .as_deref()
+            .map(space_cjk_for_fts)
+            .unwrap_or_default();
+        let meta_json = serde_json::to_string(&meta)?;
+        let now = now_millis();
+
+        let fts_seq = self.next_fts_seq;
+        self.next_fts_seq += 1;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE clips
+             SET content_hash = ?1,
+                 kind = ?2,
+                 preview_text = ?3,
+                 text_content = ?4,
+                 html_content = NULL,
+                 rtf_blob_hash = NULL,
+                 blob_hash = ?5,
+                 byte_size = ?6,
+                 updated_at_ms = ?7,
+                 fts_seq = ?8,
+                 meta_json = ?9,
+                 pinyin_full = ?10,
+                 pinyin_initials = ?11
+             WHERE id = ?12",
+            params![
+                content_hash,
+                kind.as_str(),
+                preview,
+                inline_text,
+                new_blob_hash,
+                new_text.len() as i64,
+                now,
+                fts_seq,
+                meta_json,
+                pinyin_full,
+                pinyin_initials,
+                id,
+            ],
+        )?;
+        tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![-old_seq])?;
+        tx.execute(
+            "INSERT INTO clips_fts (
+                rowid, clip_id, kind_token, spaced_text, title_alias, ocr_text, source_app_name, pinyin_full, pinyin_initials
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                -fts_seq,
+                id,
+                format!("k_{}", kind.as_str()),
+                spaced_body,
+                spaced_alias,
+                ocr_text,
+                app_name,
+                pinyin_full,
+                pinyin_initials,
+            ],
+        )?;
+        tx.commit()?;
+
+        // Immediately reclaim any replaced blob files if unreferenced.
+        for hash in [old_blob, old_rtf_blob].into_iter().flatten() {
+            if !self.is_blob_hash_referenced(&hash)? {
+                let _ = self.cas.remove_blob_by_hash(&hash);
+            }
+        }
+        self.get_clip_item(id)
+    }
+
+    pub fn update_link_title(&mut self, id: i64, title: &str) -> Result<bool> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(false);
+        }
+        type LinkRow = (i64, String, String, Option<String>, String, String, String);
+        let row: Option<LinkRow> = self
+            .conn
+            .query_row(
+                "SELECT fts_seq, kind, COALESCE(text_content, preview_text), title_alias,
+                        COALESCE(ocr_text, ''), source_app_name, meta_json
+                 FROM clips WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((fts_seq, kind_str, body_text, title_alias, ocr_text, app_name, meta_json)) = row
+        else {
+            return Ok(false);
+        };
+        let mut meta: ClipMeta = serde_json::from_str(&meta_json).unwrap_or_default();
+        if meta.link_title.as_deref() == Some(title) {
+            return Ok(false);
+        }
+        meta.link_title = Some(title.to_string());
+        let new_meta_json = serde_json::to_string(&meta)?;
+
+        let combined_body = compose_searchable_text(&body_text, None, Some(title));
+        let combined_pinyin = compose_searchable_text(&body_text, title_alias.as_deref(), Some(title));
+        let (pinyin_full, pinyin_initials) = to_pinyin_index(&combined_pinyin);
+        let spaced_body = space_cjk_for_fts(&combined_body);
+        let spaced_alias = title_alias
+            .as_deref()
+            .map(space_cjk_for_fts)
+            .unwrap_or_default();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE clips SET meta_json = ?1, pinyin_full = ?2, pinyin_initials = ?3 WHERE id = ?4",
+            params![new_meta_json, pinyin_full, pinyin_initials, id],
+        )?;
+        tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![-fts_seq])?;
+        tx.execute(
+            "INSERT INTO clips_fts (
+                rowid, clip_id, kind_token, spaced_text, title_alias, ocr_text, source_app_name, pinyin_full, pinyin_initials
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                -fts_seq,
+                id,
+                format!("k_{kind_str}"),
+                spaced_body,
+                spaced_alias,
+                ocr_text,
+                app_name,
+                pinyin_full,
+                pinyin_initials,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn update_pinboard(&self, id: i64, name: &str, icon: &str, color: u32) -> Result<Pinboard> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            bail!("看板名称不能为空");
+        }
+        let icon = if icon.trim().is_empty() { "★" } else { icon.trim() };
+        let updated = self.conn.execute(
+            "UPDATE pinboards SET name = ?1, icon = ?2, color = ?3 WHERE id = ?4",
+            params![trimmed, icon, color as i64, id],
+        )?;
+        if updated == 0 {
+            bail!("未找到指定看板");
+        }
+        let sort_order: i64 = self.conn.query_row(
+            "SELECT sort_order FROM pinboards WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(Pinboard {
+            id,
+            name: trimmed.to_string(),
+            icon: icon.to_string(),
+            color,
+            sort_order,
+        })
+    }
+
+    pub fn delete_pinboard(&self, id: i64) -> Result<()> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM pinboards", [], |r| r.get(0))?;
+        if count <= 1 {
+            bail!("至少保留一个置顶看板");
+        }
+        self.conn
+            .execute("DELETE FROM pinboards WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_history(&mut self, keep_pinned: bool) -> Result<CleanupReport> {
+        let sql_select = if keep_pinned {
+            "SELECT id, fts_seq FROM clips
+             WHERE NOT EXISTS (SELECT 1 FROM pinboard_items pi WHERE pi.clip_id = clips.id)"
+        } else {
+            "SELECT id, fts_seq FROM clips"
+        };
+        let mut stmt = self.conn.prepare(sql_select)?;
+        let victims: Vec<(i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let deleted_clips = self.delete_clip_batch(&victims)?;
+        let (removed_blobs, removed_thumbs, freed_bytes) = self.gc_cas()?;
+        Ok(CleanupReport {
+            deleted_clips,
+            removed_blobs,
+            removed_thumbs,
+            freed_bytes,
+        })
+    }
+
+    /// Removes non-pinned history items exceeding age (`retention_days`) or count (`max_history_items`),
+    /// then sweeps any orphaned CAS blobs and thumbnails. Pinned clips are NEVER pruned.
+    pub fn enforce_retention(
+        &mut self,
+        retention_days: u32,
+        max_history_items: usize,
+    ) -> Result<CleanupReport> {
+        let mut victim_map: HashMap<i64, i64> = HashMap::new();
+
+        if retention_days > 0 {
+            let cutoff_ms = now_millis().saturating_sub((retention_days as i64) * 86_400_000);
+            let mut stmt = self.conn.prepare(
+                "SELECT id, fts_seq FROM clips
+                 WHERE updated_at_ms < ?1
+                   AND NOT EXISTS (SELECT 1 FROM pinboard_items pi WHERE pi.clip_id = clips.id)",
+            )?;
+            let rows = stmt.query_map(params![cutoff_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (id, seq) = r?;
+                victim_map.insert(id, seq);
+            }
+        }
+
+        if max_history_items > 0 {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, fts_seq FROM clips
+                 WHERE NOT EXISTS (SELECT 1 FROM pinboard_items pi WHERE pi.clip_id = clips.id)
+                 ORDER BY updated_at_ms DESC
+                 LIMIT -1 OFFSET ?1",
+            )?;
+            let rows = stmt.query_map(params![max_history_items as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (id, seq) = r?;
+                victim_map.insert(id, seq);
+            }
+        }
+
+        let victims: Vec<(i64, i64)> = victim_map.into_iter().collect();
+        let deleted_clips = self.delete_clip_batch(&victims)?;
+        let (removed_blobs, removed_thumbs, freed_bytes) = self.gc_cas()?;
+        Ok(CleanupReport {
+            deleted_clips,
+            removed_blobs,
+            removed_thumbs,
+            freed_bytes,
+        })
+    }
+
+    pub fn gc_cas(&self) -> Result<(usize, usize, u64)> {
+        let mut live_blobs = HashSet::new();
+        let mut live_thumbs = HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob_hash, rtf_blob_hash, thumb_path FROM clips")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (b, rtf_b, thumb) = r?;
+            if let Some(h) = b {
+                live_blobs.insert(h);
+            }
+            if let Some(h) = rtf_b {
+                live_blobs.insert(h);
+            }
+            if let Some(t) = thumb {
+                live_thumbs.insert(PathBuf::from(t));
+            }
+        }
+        Ok(self.cas.gc_unreferenced(&live_blobs, &live_thumbs))
+    }
+
+    fn delete_clip_batch(&mut self, victims: &[(i64, i64)]) -> Result<usize> {
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut del_clip = tx.prepare_cached("DELETE FROM clips WHERE id = ?1")?;
+        let mut del_fts = tx.prepare_cached("DELETE FROM clips_fts WHERE rowid = ?1")?;
+        let mut deleted = 0usize;
+        for &(id, seq) in victims {
+            deleted += del_clip.execute(params![id])?;
+            let _ = del_fts.execute(params![-seq]);
+        }
+        drop(del_clip);
+        drop(del_fts);
+        tx.commit()?;
+        self.cached_total_clips = self.cached_total_clips.saturating_sub(deleted);
+        Ok(deleted)
+    }
+
+    fn is_blob_hash_referenced(&self, hash: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM clips WHERE blob_hash = ?1 OR rtf_blob_hash = ?1 LIMIT 1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn is_thumb_path_referenced(&self, path: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM clips WHERE thumb_path = ?1 LIMIT 1",
+                params![path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn list_pinboards(&self) -> Result<Vec<Pinboard>> {
@@ -822,10 +1332,15 @@ impl ClipStore {
             let (cid, pid) = r?;
             map.entry(cid).or_default().push(pid);
         }
+        let mut icon_cache: HashMap<String, Option<String>> = HashMap::new();
         for item in items.iter_mut() {
             if let Some(pids) = map.remove(&item.id) {
                 item.pinboard_ids = pids;
             }
+            item.source_app_icon = icon_cache
+                .entry(item.source_app_id.clone())
+                .or_insert_with(|| self.resolve_existing_app_icon(&item.source_app_id))
+                .clone();
         }
         Ok(())
     }
@@ -953,6 +1468,7 @@ fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
         title_alias: r.get(4)?,
         source_app_id: r.get(5)?,
         source_app_name: r.get(6)?,
+        source_app_icon: None,
         accent_color: r.get::<_, i64>(7)? as u32,
         thumb_path: r.get(8)?,
         byte_size: r.get(9)?,
@@ -962,6 +1478,28 @@ fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
         meta,
         pinboard_ids: Vec::new(),
     })
+}
+
+fn compose_searchable_text(
+    body: &str,
+    title_alias: Option<&str>,
+    link_title: Option<&str>,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(a) = title_alias
+        && !a.is_empty()
+    {
+        parts.push(a);
+    }
+    if let Some(t) = link_title
+        && !t.is_empty()
+    {
+        parts.push(t);
+    }
+    if !body.is_empty() {
+        parts.push(body);
+    }
+    parts.join(" ")
 }
 
 fn migrate_schema(conn: &Connection) -> Result<()> {
@@ -1250,6 +1788,100 @@ mod tests {
             .unwrap();
         let content = store.get_clip_content(item.id).unwrap().unwrap();
         assert_eq!(content.rtf.as_deref(), Some(&br"{\rtf1 migrated}"[..]));
+    }
+
+    #[test]
+    fn pinboard_crud_rename_edit_link_title_and_retention_gc() {
+        let mut store = temp_store("phase2_store");
+        let app = ActiveAppInfo::default();
+
+        // 1. Pinboard create / update / delete
+        let board = store.create_pinboard("代码片段", "💻", 0x10B981).unwrap();
+        let updated = store
+            .update_pinboard(board.id, "开发常用", "⚡", 0x8B5CF6)
+            .unwrap();
+        assert_eq!(updated.name, "开发常用");
+        assert_eq!(updated.icon, "⚡");
+        assert_eq!(updated.color, 0x8B5CF6);
+
+        // 2. Rename clip alias & search by alias pinyin
+        let c1 = store.ingest_text_simple("hello world", app.clone()).unwrap();
+        let renamed = store.rename_clip(c1.id, Some("常用邮箱模板")).unwrap().unwrap();
+        assert_eq!(renamed.title_alias.as_deref(), Some("常用邮箱模板"));
+        let alias_hits = store
+            .query_clips(&SearchQuery {
+                query: "cyyx".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(alias_hits.items.len(), 1);
+        assert_eq!(alias_hits.items[0].id, c1.id);
+
+        // 3. Edit clip text & reclassify to Code
+        let edited = store
+            .edit_clip_text(c1.id, "{\"key\": \"updated_value\"}")
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.kind, ClipKind::Code);
+        assert_eq!(edited.meta.language.as_deref(), Some("JSON"));
+        let edit_hits = store
+            .query_clips(&SearchQuery {
+                query: "updated_value".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(edit_hits.items.len(), 1);
+
+        // 4. Link title update & search by title
+        let link = store
+            .ingest_text_simple("https://rust-lang.org", app.clone())
+            .unwrap();
+        assert!(store.update_link_title(link.id, "Rust 程序设计语言").unwrap());
+        let link_hits = store
+            .query_clips(&SearchQuery {
+                query: "程序设计".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link_hits.items.len(), 1);
+        assert_eq!(link_hits.items[0].meta.link_title.as_deref(), Some("Rust 程序设计语言"));
+
+        // 5. Retention cleanup preserves pinned clips and GCs orphan blobs
+        store.toggle_pinboard(c1.id, board.id).unwrap();
+        let old_ts = now_millis() - 40 * 86_400_000;
+        let big_old_text = "stale-blob-content ".repeat(4000); // >64 KiB -> CAS blob
+        let old_clip = store
+            .ingest(&RawClipboardPayload {
+                text: Some(big_old_text),
+                html: None,
+                rtf: None,
+                image_png: None,
+                image_dimensions: None,
+                files: vec![],
+                source_app: app.clone(),
+                is_concealed: false,
+                is_transient: false,
+                is_auto_generated: false,
+                captured_at_ms: old_ts,
+            })
+            .unwrap();
+        let report = store.enforce_retention(30, 100).unwrap();
+        assert_eq!(report.deleted_clips, 1);
+        assert!(report.removed_blobs >= 1);
+        assert!(report.freed_bytes > 0);
+        assert!(store.get_clip_item(old_clip.id).unwrap().is_none());
+        assert!(store.get_clip_item(c1.id).unwrap().is_some());
+
+        // 6. Clear history keeping pinned preserves pinned c1 and deletes unpinned link
+        let clear_rep = store.clear_history(true).unwrap();
+        assert_eq!(clear_rep.deleted_clips, 1);
+        assert!(store.get_clip_item(c1.id).unwrap().is_some());
+        assert!(store.get_clip_item(link.id).unwrap().is_none());
+
+        store.delete_pinboard(board.id).unwrap();
     }
 
     #[test]

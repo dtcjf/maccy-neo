@@ -1,11 +1,13 @@
 use crate::card::{format_byte_size, format_relative_time, is_light_rgb};
 use crate::drawer::DrawerView;
-use clip_core::{ClipContent, ClipItem, ClipKind, rgb_to_hsl};
+use crate::syntax::highlight_code;
+use crate::theme::ThemePalette;
+use clip_core::{ClipContent, ClipItem, ClipKind, ThemeMode, rgb_to_hsl};
 use clip_ipc::{IpcRequest, IpcResponse, send_request};
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, MouseButton, ObjectFit,
     ScrollEvent, ScrollHandle, SharedString, Subscription, Window, WindowHandle, actions, div, img,
-    point, prelude::*, px, rgb, rgba,
+    point, prelude::*, px, rgb,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +21,7 @@ actions!(
         QuickLookPaste,
         QuickLookPlainPaste,
         QuickLookCopyOnly,
+        QuickLookEdit,
         QuickLookScrollUp,
         QuickLookScrollDown,
         QuickLookPageUp,
@@ -32,7 +35,9 @@ pub struct QuickLookView {
     tokio_handle: tokio::runtime::Handle,
     drawer_handle: WindowHandle<DrawerView>,
     _activation_sub: Subscription,
+    _appearance_sub: Subscription,
 
+    theme_mode: ThemeMode,
     item: ClipItem,
     content: Option<ClipContent>,
     loading: bool,
@@ -63,11 +68,16 @@ impl QuickLookView {
             KeyBinding::new("cmd-c", QuickLookCopyOnly, Some("QuickLook")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-c", QuickLookCopyOnly, Some("QuickLook")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-e", QuickLookEdit, Some("QuickLook")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-e", QuickLookEdit, Some("QuickLook")),
         ]);
     }
 
     pub fn new(
         item: ClipItem,
+        theme_mode: ThemeMode,
         tokio_handle: tokio::runtime::Handle,
         drawer_handle: WindowHandle<DrawerView>,
         window: &mut Window,
@@ -75,6 +85,13 @@ impl QuickLookView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        let appearance_sub = window.observe_window_appearance({
+            let view = cx.entity().downgrade();
+            move |_, cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }
+        });
 
         let drawer_for_blur = drawer_handle;
         let activation_sub = cx.observe_window_activation(window, move |this, window, cx| {
@@ -95,7 +112,9 @@ impl QuickLookView {
                         .unwrap_or(false);
                     if !ql_active && !drawer_active {
                         let _ = drawer_for_blur.update(cx, |drawer, drawer_win, cx| {
-                            drawer.hide_drawer(false, drawer_win, cx);
+                            if !drawer.has_active_child_window(cx) {
+                                drawer.hide_drawer(false, drawer_win, cx);
+                            }
                         });
                     }
                 });
@@ -110,6 +129,8 @@ impl QuickLookView {
             tokio_handle,
             drawer_handle,
             _activation_sub: activation_sub,
+            _appearance_sub: appearance_sub,
+            theme_mode,
             item: item.clone(),
             content: None,
             loading: true,
@@ -120,8 +141,15 @@ impl QuickLookView {
         view
     }
 
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        cx.notify();
+    }
+
     pub fn set_item(&mut self, item: ClipItem, cx: &mut Context<Self>) {
         if self.item.id == item.id && self.content.is_some() {
+            self.item = item;
+            cx.notify();
             return;
         }
         self.item = item.clone();
@@ -208,6 +236,17 @@ impl QuickLookView {
         });
     }
 
+    fn edit_clip(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.item.kind, ClipKind::Image | ClipKind::Files) {
+            return;
+        }
+        let drawer = self.drawer_handle;
+        let _ = drawer.update(cx, |view, drawer_win, cx| {
+            view.close_quick_look(false, None, cx);
+            view.open_edit_clip_window(drawer_win, cx);
+        });
+    }
+
     fn scroll_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
         let cur_y: f32 = self.scroll_handle.offset().y.into();
         let next_y = (cur_y + delta_y).min(0.0);
@@ -223,7 +262,7 @@ impl QuickLookView {
         }
     }
 
-    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&self, theme: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         if self.loading && self.content.is_none() {
             return div()
                 .size_full()
@@ -231,7 +270,7 @@ impl QuickLookView {
                 .items_center()
                 .justify_center()
                 .text_size(px(13.0))
-                .text_color(rgb(0x94A3B8))
+                .text_color(theme.text_muted)
                 .child("正在加载完整内容…")
                 .into_any_element();
         }
@@ -243,7 +282,7 @@ impl QuickLookView {
                 .items_center()
                 .justify_center()
                 .text_size(px(13.0))
-                .text_color(rgb(0xF87171))
+                .text_color(theme.danger)
                 .child(SharedString::from(err.clone()))
                 .into_any_element();
         }
@@ -259,9 +298,9 @@ impl QuickLookView {
                     div()
                         .size_full()
                         .rounded(px(10.0))
-                        .bg(rgb(0x0D1017))
+                        .bg(theme.image_matte_bg)
                         .border_1()
-                        .border_color(rgba(0xFFFFFF18))
+                        .border_color(theme.divider)
                         .p(px(12.0))
                         .flex()
                         .items_center()
@@ -280,7 +319,7 @@ impl QuickLookView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(0x94A3B8))
+                        .text_color(theme.text_muted)
                         .child("图片文件不可用")
                         .into_any_element()
                 }
@@ -336,9 +375,9 @@ impl QuickLookView {
                                     div()
                                         .flex_1()
                                         .rounded(px(8.0))
-                                        .bg(rgb(0x161B26))
+                                        .bg(theme.code_bg)
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF18))
+                                        .border_color(theme.divider)
                                         .px(px(12.0))
                                         .py(px(10.0))
                                         .flex()
@@ -347,14 +386,14 @@ impl QuickLookView {
                                         .child(
                                             div()
                                                 .text_size(px(10.5))
-                                                .text_color(rgb(0x94A3B8))
+                                                .text_color(theme.text_muted)
                                                 .child(label),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(13.5))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xF8FAFC))
+                                                .text_color(theme.text_primary)
                                                 .child(SharedString::from(val)),
                                         )
                                 },
@@ -372,9 +411,9 @@ impl QuickLookView {
                     .id("ql-files-scroll")
                     .size_full()
                     .rounded(px(10.0))
-                    .bg(rgb(0x11151E))
+                    .bg(theme.code_bg)
                     .border_1()
-                    .border_color(rgba(0xFFFFFF18))
+                    .border_color(theme.divider)
                     .p(px(12.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
@@ -399,7 +438,7 @@ impl QuickLookView {
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(8.0))
-                            .bg(rgba(0xFFFFFF0C))
+                            .bg(theme.pill_bg)
                             .child(
                                 div()
                                     .flex()
@@ -416,7 +455,7 @@ impl QuickLookView {
                                                 div()
                                                     .text_size(px(13.0))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xF1F5F9))
+                                                    .text_color(theme.text_primary)
                                                     .truncate()
                                                     .child(SharedString::from(name)),
                                             )
@@ -427,14 +466,14 @@ impl QuickLookView {
                                                     .rounded(px(4.0))
                                                     .text_size(px(10.0))
                                                     .bg(if exists {
-                                                        rgba(0x10B98133)
+                                                        theme.success_soft
                                                     } else {
-                                                        rgba(0xEF444433)
+                                                        theme.danger_soft
                                                     })
                                                     .text_color(if exists {
-                                                        rgb(0x34D399)
+                                                        theme.success
                                                     } else {
-                                                        rgb(0xF87171)
+                                                        theme.danger
                                                     })
                                                     .child(if exists { "存在" } else { "已移除" }),
                                             ),
@@ -442,7 +481,7 @@ impl QuickLookView {
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(rgb(0x94A3B8))
+                                            .text_color(theme.text_muted)
                                             .truncate()
                                             .child(SharedString::from(path_str)),
                                     ),
@@ -455,10 +494,10 @@ impl QuickLookView {
                                         .py(px(4.0))
                                         .rounded(px(6.0))
                                         .cursor_pointer()
-                                        .bg(rgba(0x3B82F638))
-                                        .hover(|s| s.bg(rgba(0x3B82F666)))
+                                        .bg(theme.accent_soft)
+                                        .hover(|s| s.bg(theme.accent))
                                         .text_size(px(11.5))
-                                        .text_color(rgb(0xBFDBFE))
+                                        .text_color(theme.accent_text)
                                         .on_mouse_down(MouseButton::Left, move |_, _, _| {
                                             let _ =
                                                 clip_platform::reveal_in_file_manager(&reveal_path);
@@ -486,15 +525,16 @@ impl QuickLookView {
                     .as_ref()
                     .and_then(|c| c.html.as_ref())
                     .is_some();
+                let link_title = self.item.meta.link_title.clone();
 
                 let mut text_box = div()
                     .id("ql-text-scroll")
                     .flex_1()
                     .w_full()
                     .rounded(px(10.0))
-                    .bg(if is_code { rgb(0x0D1117) } else { rgb(0x131722) })
+                    .bg(theme.code_bg)
                     .border_1()
-                    .border_color(rgba(0xFFFFFF18))
+                    .border_color(theme.divider)
                     .p(px(14.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
@@ -502,7 +542,7 @@ impl QuickLookView {
                     .whitespace_normal()
                     .text_size(if is_code { px(12.5) } else { px(13.5) })
                     .line_height(if is_code { px(19.0) } else { px(21.0) })
-                    .text_color(rgb(0xE2E8F0));
+                    .text_color(theme.text_primary);
 
                 if is_code {
                     #[cfg(target_os = "macos")]
@@ -513,15 +553,27 @@ impl QuickLookView {
                     {
                         text_box = text_box.font_family("monospace");
                     }
+                    let highlighted =
+                        highlight_code(&full_text, self.item.meta.language.as_deref(), theme);
+                    text_box = text_box.child(highlighted);
+                } else {
+                    text_box = text_box.child(SharedString::from(full_text));
                 }
-
-                let text_box = text_box.child(SharedString::from(full_text));
 
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .when_some(link_title, |el, title| {
+                        el.child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(title)),
+                        )
+                    })
                     .when(has_rtf || has_html, |el| {
                         let mut formats = Vec::new();
                         if has_rtf {
@@ -536,7 +588,7 @@ impl QuickLookView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x94A3B8))
+                                .text_color(theme.text_muted)
                                 .child(SharedString::from(format!(
                                     "已保留富文本格式：{}（Enter 原样回贴 · Shift+Enter 纯文本）",
                                     formats.join(" + ")
@@ -557,7 +609,9 @@ impl Focusable for QuickLookView {
 }
 
 impl Render for QuickLookView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::resolve(self.theme_mode, window.appearance());
+
         let kind_badge = match self.item.kind {
             ClipKind::Code => self
                 .item
@@ -594,8 +648,11 @@ impl Render for QuickLookView {
         } else {
             None
         };
+        let can_edit = !matches!(self.item.kind, ClipKind::Image | ClipKind::Files);
+        let app_icon = self.item.source_app_icon.clone();
+        let alias = self.item.title_alias.clone();
 
-        let body = self.render_body(cx);
+        let body = self.render_body(&theme, cx);
 
         div()
             .id("quick-look-window")
@@ -606,16 +663,17 @@ impl Render for QuickLookView {
             .flex_col()
             .rounded(px(14.0))
             .overflow_hidden()
-            .bg(rgba(0x131720F5))
+            .bg(theme.surface_bg)
             .border_1()
-            .border_color(rgba(0xFFFFFF2E))
-            .text_color(rgb(0xF8FAFC))
+            .border_color(theme.drawer_border)
+            .text_color(theme.text_primary)
             .on_action(cx.listener(Self::close_self))
             .on_action(cx.listener(Self::prev_card))
             .on_action(cx.listener(Self::next_card))
             .on_action(cx.listener(|v, _: &QuickLookPaste, _, cx| v.paste_now(false, cx)))
             .on_action(cx.listener(|v, _: &QuickLookPlainPaste, _, cx| v.paste_now(true, cx)))
             .on_action(cx.listener(|v, _: &QuickLookCopyOnly, _, cx| v.copy_only(cx)))
+            .on_action(cx.listener(|v, _: &QuickLookEdit, _, cx| v.edit_clip(cx)))
             .on_action(cx.listener(|v, _: &QuickLookScrollUp, _, cx| v.scroll_by(64.0, cx)))
             .on_action(cx.listener(|v, _: &QuickLookScrollDown, _, cx| v.scroll_by(-64.0, cx)))
             .on_action(cx.listener(|v, _: &QuickLookPageUp, _, cx| v.scroll_by(280.0, cx)))
@@ -629,35 +687,57 @@ impl Render for QuickLookView {
                     .gap(px(12.0))
                     .px(px(16.0))
                     .py(px(11.0))
-                    .bg(rgba(0x00000044))
+                    .bg(theme.card_footer_bg)
                     .border_b_1()
-                    .border_color(rgba(0xFFFFFF18))
+                    .border_color(theme.divider)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .overflow_hidden()
-                            .child(
+                            .child(if let Some(icon_path) = app_icon {
+                                img(PathBuf::from(icon_path))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex_none()
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .w(px(10.0))
                                     .h(px(10.0))
                                     .rounded(px(999.0))
                                     .bg(rgb(self.item.accent_color))
-                                    .flex_none(),
-                            )
+                                    .flex_none()
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xF8FAFC))
+                                    .text_color(theme.text_primary)
                                     .truncate()
                                     .child(SharedString::from(self.item.source_app_name.clone())),
                             )
+                            .when_some(alias, |el, a| {
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(theme.accent_soft)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.accent_text)
+                                        .truncate()
+                                        .child(SharedString::from(a)),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x94A3B8))
+                                    .text_color(theme.text_muted)
                                     .truncate()
                                     .child(SharedString::from(meta_info)),
                             ),
@@ -676,13 +756,31 @@ impl Render for QuickLookView {
                                         .py(px(4.0))
                                         .rounded(px(6.0))
                                         .cursor_pointer()
-                                        .bg(rgba(0xFFFFFF16))
-                                        .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                        .bg(theme.pill_bg)
+                                        .hover(|s| s.bg(theme.pill_hover_bg))
                                         .text_size(px(11.5))
                                         .on_mouse_down(MouseButton::Left, move |_, _, _| {
                                             let _ = clip_platform::open_url(url.trim());
                                         })
                                         .child("打开链接"),
+                                )
+                            })
+                            .when(can_edit, |el| {
+                                el.child(
+                                    div()
+                                        .id("ql-btn-edit")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(theme.pill_bg)
+                                        .hover(|s| s.bg(theme.pill_hover_bg))
+                                        .text_size(px(11.5))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|v, _, _, cx| v.edit_clip(cx)),
+                                        )
+                                        .child("编辑"),
                                 )
                             })
                             .child(
@@ -692,8 +790,8 @@ impl Render for QuickLookView {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .bg(rgba(0xFFFFFF16))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                    .bg(theme.pill_bg)
+                                    .hover(|s| s.bg(theme.pill_hover_bg))
                                     .text_size(px(11.5))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -708,8 +806,8 @@ impl Render for QuickLookView {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .bg(rgb(0x3B82F6))
-                                    .hover(|s| s.bg(rgb(0x2563EB)))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
                                     .text_size(px(11.5))
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(
@@ -725,10 +823,10 @@ impl Render for QuickLookView {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .bg(rgba(0xFFFFFF12))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF24)))
+                                    .bg(theme.pill_bg)
+                                    .hover(|s| s.bg(theme.pill_hover_bg))
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0xCBD5E1))
+                                    .text_color(theme.text_secondary)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|v, _, w, cx| {
@@ -749,12 +847,12 @@ impl Render for QuickLookView {
                     .justify_between()
                     .px(px(16.0))
                     .py(px(8.0))
-                    .bg(rgba(0x00000033))
+                    .bg(theme.card_footer_bg)
                     .border_t_1()
-                    .border_color(rgba(0xFFFFFF12))
+                    .border_color(theme.divider)
                     .text_size(px(11.0))
-                    .text_color(rgb(0x64748B))
-                    .child("←/→ 切换卡片 · ↑/↓ 滚动 · Enter 粘贴 · Shift+Enter 纯文本 · ⌘C 仅复制 · Space/Esc 返回"),
+                    .text_color(theme.text_muted)
+                    .child("←/→ 切换卡片 · ↑/↓ 滚动 · Enter 粘贴 · ⇧Enter 纯文本 · ⌘C 仅复制 · ⌘E 编辑 · Space/Esc 返回"),
             )
     }
 }

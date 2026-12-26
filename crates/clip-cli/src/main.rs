@@ -37,6 +37,10 @@ enum Command {
     },
     /// Run search latency benchmark against clipd
     Bench,
+    /// Run retention cleanup & CAS garbage collection now
+    Cleanup,
+    /// Print active configuration (config.toml)
+    Config,
     /// macOS only: write a ConcealedType secret to NSPasteboard to verify privacy filtering
     TestConcealed,
 }
@@ -138,6 +142,21 @@ async fn main() -> Result<()> {
                 println!("Summary: P50={p50:.2} ms | P95={p95:.2} ms");
             }
         }
+        Command::Cleanup => match send(IpcRequest::RunCleanup).await? {
+            IpcResponse::Cleanup(rep) => {
+                println!(
+                    "Cleanup done: deleted_clips={}, removed_blobs={}, removed_thumbs={}, freed={} bytes",
+                    rep.deleted_clips, rep.removed_blobs, rep.removed_thumbs, rep.freed_bytes
+                );
+            }
+            other => bail!("unexpected response: {other:?}"),
+        },
+        Command::Config => match send(IpcRequest::GetConfig).await? {
+            IpcResponse::Config(cfg) => {
+                println!("{}", toml::to_string_pretty(&cfg)?);
+            }
+            other => bail!("unexpected response: {other:?}"),
+        },
         Command::TestConcealed => {
             #[cfg(target_os = "macos")]
             {

@@ -1,11 +1,12 @@
+use crate::drawer::DrawerView;
+use crate::syntax::highlight_code;
+use crate::theme::ThemePalette;
 use clip_core::{ClipItem, ClipKind, now_millis};
 use gpui::{
     AnyElement, Context, MouseButton, MouseDownEvent, ObjectFit, SharedString, div, img,
     prelude::*, px, rgb, rgba,
 };
 use std::path::PathBuf;
-
-use crate::drawer::DrawerView;
 
 pub const CARD_WIDTH: f32 = 264.0;
 pub const CARD_HEIGHT: f32 = 224.0;
@@ -16,6 +17,7 @@ pub fn render_clip_card(
     idx: usize,
     item: &ClipItem,
     selected: bool,
+    theme: &ThemePalette,
     cx: &mut Context<DrawerView>,
 ) -> AnyElement {
     let header_bg = rgb(item.accent_color);
@@ -33,15 +35,17 @@ pub fn render_clip_card(
     };
 
     let footer_meta = build_footer_meta(item);
-    let body = render_card_body(item);
+    let body = render_card_body(item, theme);
 
     let border_col = if selected {
-        rgb(0x60A5FA)
+        theme.card_selected_border
     } else {
-        rgba(0xFFFFFF24)
+        theme.card_border
     };
 
     let card_id = ("clip-card", item.id as usize);
+    let app_icon_path = item.source_app_icon.clone();
+    let alias_text = item.title_alias.clone();
 
     div()
         .id(card_id)
@@ -52,7 +56,7 @@ pub fn render_clip_card(
         .flex_col()
         .rounded(px(12.0))
         .overflow_hidden()
-        .bg(rgb(0x1E222B))
+        .bg(theme.card_bg)
         .border_2()
         .border_color(border_col)
         .cursor_pointer()
@@ -71,14 +75,15 @@ pub fn render_clip_card(
                 view.open_context_menu(idx, ev.position, window, cx);
             }),
         )
-        // Header bar (Paste signature app-tinted header)
+        // Header bar (Paste signature app-tinted header + real OS app icon)
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(12.0))
-                .py(px(8.0))
+                .gap(px(6.0))
+                .px(px(11.0))
+                .py(px(7.5))
                 .bg(header_bg)
                 .text_color(header_fg)
                 .child(
@@ -87,6 +92,16 @@ pub fn render_clip_card(
                         .items_center()
                         .gap(px(6.0))
                         .overflow_hidden()
+                        .when_some(app_icon_path, |el, icon_path| {
+                            el.child(
+                                img(PathBuf::from(icon_path))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(4.0))
+                                    .flex_none()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -99,12 +114,29 @@ pub fn render_clip_card(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
+                        .flex_none()
                         .text_size(px(11.0))
                         .when(is_pinned, |el| el.child("★"))
                         .child(SharedString::from(rel_time)),
                 ),
         )
+        // Optional custom alias ribbon
+        .when_some(alias_text, |el, alias| {
+            el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.5))
+                    .bg(theme.accent_soft)
+                    .border_b_1()
+                    .border_color(theme.divider)
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.accent_text)
+                    .truncate()
+                    .child(SharedString::from(alias)),
+            )
+        })
         // Body
         .child(
             div()
@@ -121,11 +153,11 @@ pub fn render_clip_card(
                 .justify_between()
                 .px(px(12.0))
                 .py(px(6.0))
-                .bg(rgba(0x00000038))
+                .bg(theme.card_footer_bg)
                 .border_t_1()
-                .border_color(rgba(0xFFFFFF12))
+                .border_color(theme.divider)
                 .text_size(px(11.0))
-                .text_color(rgb(0x94A3B8))
+                .text_color(theme.text_muted)
                 .child(SharedString::from(footer_meta))
                 .when_some(shortcut_label, |el, label| {
                     el.child(
@@ -134,14 +166,14 @@ pub fn render_clip_card(
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(if selected {
-                                rgba(0x3B82F666)
+                                theme.accent
                             } else {
-                                rgba(0xFFFFFF16)
+                                theme.pill_bg
                             })
                             .text_color(if selected {
                                 rgb(0xFFFFFF)
                             } else {
-                                rgb(0xCBD5E1)
+                                theme.text_secondary
                             })
                             .child(SharedString::from(label)),
                     )
@@ -150,7 +182,7 @@ pub fn render_clip_card(
         .into_any_element()
 }
 
-fn render_card_body(item: &ClipItem) -> AnyElement {
+fn render_card_body(item: &ClipItem, theme: &ThemePalette) -> AnyElement {
     match item.kind {
         ClipKind::Color => {
             let swatch_rgb = item.meta.color_rgb.unwrap_or(0x3B82F6);
@@ -192,7 +224,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                 div()
                     .size_full()
                     .rounded(px(6.0))
-                    .bg(rgb(0x111318))
+                    .bg(theme.image_matte_bg)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -210,7 +242,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0x94A3B8))
+                    .text_color(theme.text_muted)
                     .child("🖼️ 图片预览")
                     .into_any_element()
             }
@@ -221,35 +253,46 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                 .domain
                 .clone()
                 .unwrap_or_else(|| "网页链接".to_string());
+            let title = item.meta.link_title.clone();
             div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().text_size(px(16.0)).child("🔗"))
+                        .child(div().text_size(px(15.0)).child("🔗"))
                         .child(
                             div()
-                                .text_size(px(14.0))
+                                .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x93C5FD))
+                                .text_color(theme.accent_text)
                                 .truncate()
                                 .child(SharedString::from(domain)),
                         ),
                 )
+                .when_some(title, |el, page_title| {
+                    el.child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .line_height(px(18.0))
+                            .text_color(theme.text_primary)
+                            .overflow_hidden()
+                            .child(SharedString::from(compact_lines(&page_title, 2))),
+                    )
+                })
                 .child(
                     div()
-                        .mt(px(8.0))
                         .flex_1()
                         .overflow_hidden()
-                        .text_size(px(12.0))
-                        .line_height(px(17.0))
-                        .text_color(rgb(0xCBD5E1))
-                        .child(SharedString::from(item.preview_text.clone())),
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(compact_lines(&item.preview_text, 3))),
                 )
                 .into_any_element()
         }
@@ -259,12 +302,14 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                 .language
                 .clone()
                 .unwrap_or_else(|| "Code".to_string());
+            let snippet = compact_lines(&item.preview_text, 6);
+            let styled = highlight_code(&snippet, item.meta.language.as_deref(), theme);
             let mut code_block = div()
                 .flex_1()
                 .overflow_hidden()
                 .text_size(px(11.0))
                 .line_height(px(16.0))
-                .text_color(rgb(0xE2E8F0));
+                .text_color(theme.text_primary);
             #[cfg(target_os = "macos")]
             {
                 code_block = code_block.font_family("Menlo");
@@ -277,7 +322,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
             div()
                 .size_full()
                 .rounded(px(6.0))
-                .bg(rgb(0x13161D))
+                .bg(theme.code_bg)
                 .p(px(8.0))
                 .flex()
                 .flex_col()
@@ -287,10 +332,10 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                     div()
                         .text_size(px(10.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x38BDF8))
+                        .text_color(theme.syn_type)
                         .child(SharedString::from(lang)),
                 )
-                .child(code_block.child(SharedString::from(compact_lines(&item.preview_text, 6))))
+                .child(code_block.child(styled))
                 .into_any_element()
         }
         ClipKind::Files => div()
@@ -304,7 +349,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
                 div()
                     .text_size(px(12.5))
                     .line_height(px(18.0))
-                    .text_color(rgb(0xE2E8F0))
+                    .text_color(theme.text_primary)
                     .overflow_hidden()
                     .child(SharedString::from(compact_lines(&item.preview_text, 4))),
             )
@@ -314,7 +359,7 @@ fn render_card_body(item: &ClipItem) -> AnyElement {
             .overflow_hidden()
             .text_size(px(12.5))
             .line_height(px(18.0))
-            .text_color(rgb(0xE2E8F0))
+            .text_color(theme.text_primary)
             .child(SharedString::from(compact_lines(&item.preview_text, 7)))
             .into_any_element(),
     }
@@ -398,4 +443,9 @@ pub fn is_light_rgb(rgb_val: u32) -> bool {
     let g = ((rgb_val >> 8) & 0xFF) as f32;
     let b = (rgb_val & 0xFF) as f32;
     (0.299 * r + 0.587 * g + 0.114 * b) > 165.0
+}
+
+#[allow(dead_code)]
+fn _unused_rgba_ref() -> gpui::Rgba {
+    rgba(0x00000000)
 }

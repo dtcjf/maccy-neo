@@ -122,3 +122,29 @@ pub fn reveal_in_file_manager(path: &str) -> Result<()> {
         Ok(())
     }
 }
+
+/// Extracts and caches an application's icon PNG, returning its vibrant dominant RGB color if detected.
+pub fn extract_app_icon_and_color(app_id: &str, dest_png: &std::path::Path) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::extract_app_icon_and_color(app_id, dest_png)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_id, dest_png);
+        None
+    }
+}
+
+/// Configures OS login auto-start for the given UI executable path.
+pub fn set_launch_at_login(enabled: bool, exe_path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_launch_at_login(enabled, exe_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enabled, exe_path);
+        Ok(())
+    }
+}

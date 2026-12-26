@@ -61,6 +61,8 @@ pub struct ClipMeta {
     pub color_rgb: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,6 +139,8 @@ pub struct ClipItem {
     pub title_alias: Option<String>,
     pub source_app_id: String,
     pub source_app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app_icon: Option<String>,
     pub accent_color: u32,
     pub thumb_path: Option<String>,
     pub byte_size: i64,
@@ -200,6 +204,14 @@ pub enum PasteOutcome {
     Pasted,
     CopiedOnlyNeedsAccessibility,
     CopiedOnlyUnsupportedPlatform,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub deleted_clips: usize,
+    pub removed_blobs: usize,
+    pub removed_thumbs: usize,
+    pub freed_bytes: u64,
 }
 
 pub fn now_millis() -> i64 {
