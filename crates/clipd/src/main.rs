@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
 use clip_core::{AppConfig, ClipKind, PasteStackManager, PrivacyConfig, should_ignore};
-use clip_ipc::{IpcRequest, IpcResponse, default_endpoint_path, read_frame, write_frame};
+use clip_ipc::{
+    IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, default_endpoint_path, read_frame, write_frame,
+};
 use clip_platform::{
     create_watcher, current_process_rss_kb, extract_app_icon_and_color, recognize_image_text,
 };
@@ -38,6 +40,7 @@ struct DaemonState {
     ignored_privacy_count: AtomicU64,
     link_tx: mpsc::UnboundedSender<(i64, String)>,
     ocr_tx: mpsc::UnboundedSender<(i64, PathBuf)>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 fn main() -> Result<()> {
@@ -67,6 +70,7 @@ fn main() -> Result<()> {
 
     let (link_tx, mut link_rx) = mpsc::unbounded_channel::<(i64, String)>();
     let (ocr_tx, mut ocr_rx) = mpsc::unbounded_channel::<(i64, PathBuf)>();
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     let state = Arc::new(DaemonState {
         store: Mutex::new(store),
@@ -78,10 +82,10 @@ fn main() -> Result<()> {
         ignored_privacy_count: AtomicU64::new(0),
         link_tx,
         ocr_tx,
+        shutdown_notify: Arc::clone(&shutdown_notify),
     });
 
     let running = Arc::new(AtomicBool::new(true));
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Run Tokio IPC server + background retention GC + async link title fetcher on a background
     // thread so the main thread stays free to drive the platform clipboard watcher (required on
@@ -193,7 +197,6 @@ fn main() -> Result<()> {
                         ipc_socket.unwrap_or_else(default_endpoint_path),
                         ipc_state,
                         ipc_running_inner,
-                        shutdown_rx,
                     )
                     .await
                 }
@@ -201,7 +204,7 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 {
                     let _ = ipc_socket;
-                    run_windows_ipc(ipc_state, ipc_running_inner, shutdown_rx).await
+                    run_windows_ipc(ipc_state, ipc_running_inner).await
                 }
             });
 
@@ -214,7 +217,7 @@ fn main() -> Result<()> {
     run_clipboard_watcher(Arc::clone(&state), Arc::clone(&running));
 
     running.store(false, Ordering::Relaxed);
-    let _ = shutdown_tx.send(());
+    shutdown_notify.notify_waiters();
     let ipc_res = ipc_handle
         .join()
         .map_err(|_| anyhow::anyhow!("clip-ipc thread panicked"))?;
@@ -331,7 +334,6 @@ async fn run_unix_ipc(
     socket_path: PathBuf,
     state: Arc<DaemonState>,
     running: Arc<AtomicBool>,
-    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     use tokio::net::UnixListener;
     use tokio::signal::unix::{SignalKind, signal};
@@ -345,7 +347,7 @@ async fn run_unix_ipc(
 
     let listener = UnixListener::bind(&socket_path)?;
     let mut sigterm = signal(SignalKind::terminate())?;
-    info!(socket = %socket_path.display(), "clipd IPC listening");
+    info!(socket = %socket_path.display(), protocol = IPC_PROTOCOL_VERSION, "clipd IPC listening");
 
     loop {
         tokio::select! {
@@ -359,8 +361,8 @@ async fn run_unix_ipc(
                 running.store(false, Ordering::Relaxed);
                 break;
             }
-            _ = &mut shutdown_rx => {
-                info!("received internal shutdown signal, stopping clipd");
+            _ = state.shutdown_notify.notified() => {
+                info!("received shutdown signal, stopping clipd");
                 running.store(false, Ordering::Relaxed);
                 break;
             }
@@ -370,13 +372,34 @@ async fn run_unix_ipc(
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
                             match read_frame::<_, IpcRequest>(&mut stream).await {
+                                Ok(IpcRequest::Shutdown) => {
+                                    info!("received IPC Shutdown request, stopping clipd");
+                                    let _ = write_frame(&mut stream, &IpcResponse::Ok).await;
+                                    st.shutdown_notify.notify_waiters();
+                                }
                                 Ok(req) => {
                                     let resp = handle_request_async(&st, req).await;
                                     if let Err(err) = write_frame(&mut stream, &resp).await {
-                                        warn!(?err, "failed to write IPC response");
+                                        error!(?err, "failed to write IPC response");
+                                        let _ = write_frame(
+                                            &mut stream,
+                                            &IpcResponse::Error {
+                                                message: format!("IPC response error: {err}"),
+                                            },
+                                        )
+                                        .await;
                                     }
                                 }
-                                Err(err) => warn!(?err, "failed to read IPC request"),
+                                Err(err) => {
+                                    warn!(?err, "failed to read IPC request");
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &IpcResponse::Error {
+                                            message: format!("IPC request error: {err}"),
+                                        },
+                                    )
+                                    .await;
+                                }
                             }
                         });
                     }
@@ -394,11 +417,10 @@ async fn run_unix_ipc(
 async fn run_windows_ipc(
     state: Arc<DaemonState>,
     running: Arc<AtomicBool>,
-    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let pipe_name = r"\\.\pipe\maccy-neo";
-    info!(pipe = pipe_name, "clipd IPC listening");
+    info!(pipe = pipe_name, protocol = IPC_PROTOCOL_VERSION, "clipd IPC listening");
 
     loop {
         let mut server = ServerOptions::new().create(pipe_name)?;
@@ -407,7 +429,7 @@ async fn run_windows_ipc(
                 running.store(false, Ordering::Relaxed);
                 break;
             }
-            _ = &mut shutdown_rx => {
+            _ = state.shutdown_notify.notified() => {
                 running.store(false, Ordering::Relaxed);
                 break;
             }
@@ -418,9 +440,34 @@ async fn run_windows_ipc(
                 }
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Ok(req) = read_frame::<_, IpcRequest>(&mut server).await {
-                        let resp = handle_request_async(&st, req).await;
-                        let _ = write_frame(&mut server, &resp).await;
+                    match read_frame::<_, IpcRequest>(&mut server).await {
+                        Ok(IpcRequest::Shutdown) => {
+                            let _ = write_frame(&mut server, &IpcResponse::Ok).await;
+                            st.shutdown_notify.notify_waiters();
+                        }
+                        Ok(req) => {
+                            let resp = handle_request_async(&st, req).await;
+                            if let Err(err) = write_frame(&mut server, &resp).await {
+                                error!(?err, "failed to write IPC response");
+                                let _ = write_frame(
+                                    &mut server,
+                                    &IpcResponse::Error {
+                                        message: format!("IPC response error: {err}"),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(?err, "failed to read IPC request");
+                            let _ = write_frame(
+                                &mut server,
+                                &IpcResponse::Error {
+                                    message: format!("IPC request error: {err}"),
+                                },
+                            )
+                            .await;
+                        }
                     }
                 });
             }
@@ -494,6 +541,7 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 .and_then(|s| s.total_clips().ok())
                 .unwrap_or(0);
             IpcResponse::Pong {
+                protocol_version: IPC_PROTOCOL_VERSION,
                 pid: std::process::id(),
                 rss_kb: current_process_rss_kb(),
                 clip_count,
@@ -501,6 +549,7 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 ignored_privacy_count: state.ignored_privacy_count.load(Ordering::Relaxed),
             }
         }
+        IpcRequest::Shutdown => IpcResponse::Ok,
         IpcRequest::QueryClips(q) => match state.store.lock() {
             Ok(store) => match store.query_clips(&q) {
                 Ok(res) => IpcResponse::Clips(res),
@@ -514,7 +563,7 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
         },
         IpcRequest::GetClipContent { id } => match state.store.lock() {
             Ok(store) => match store.get_clip_content(id) {
-                Ok(c) => IpcResponse::ClipContent(c),
+                Ok(content) => IpcResponse::ClipContent { content },
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
                 },
@@ -547,7 +596,9 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
         },
         IpcRequest::RenameClip { id, title_alias } => match state.store.lock() {
             Ok(mut store) => match store.rename_clip(id, title_alias.as_deref()) {
-                Ok(item) => IpcResponse::Clip(item.map(Box::new)),
+                Ok(item) => IpcResponse::Clip {
+                    clip: item.map(Box::new),
+                },
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
                 },
@@ -558,7 +609,9 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
         },
         IpcRequest::EditClipText { id, text } => match state.store.lock() {
             Ok(mut store) => match store.edit_clip_text(id, &text) {
-                Ok(item) => IpcResponse::Clip(item.map(Box::new)),
+                Ok(item) => IpcResponse::Clip {
+                    clip: item.map(Box::new),
+                },
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
                 },
@@ -569,7 +622,7 @@ fn handle_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
         },
         IpcRequest::ListPinboards => match state.store.lock() {
             Ok(store) => match store.list_pinboards() {
-                Ok(boards) => IpcResponse::Pinboards(boards),
+                Ok(pinboards) => IpcResponse::Pinboards { pinboards },
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
                 },

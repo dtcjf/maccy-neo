@@ -258,7 +258,7 @@ impl StackPanelView {
                         if let Some(ref txt) = entry.inline_text {
                             parts.push(txt.clone());
                         } else if let Some(cid) = entry.clip_id
-                            && let Ok(IpcResponse::ClipContent(Some(c))) =
+                            && let Ok(IpcResponse::ClipContent { content: Some(c) }) =
                                 rt.block_on(send_request(&IpcRequest::GetClipContent { id: cid }))
                         {
                             parts.push(
@@ -331,8 +331,9 @@ fn resolve_entry_payload(
         });
     }
     if let Some(cid) = entry.clip_id
-        && let Ok(IpcResponse::ClipContent(Some(content))) =
-            rt.block_on(send_request(&IpcRequest::GetClipContent { id: cid }))
+        && let Ok(IpcResponse::ClipContent {
+            content: Some(content),
+        }) = rt.block_on(send_request(&IpcRequest::GetClipContent { id: cid }))
     {
         let text_payload = if entry.kind == ClipKind::Image {
             content.text

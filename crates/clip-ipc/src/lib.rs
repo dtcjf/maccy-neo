@@ -9,11 +9,15 @@ use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Wire protocol version verified during `Ping`/`Pong` handshake so `clip-ui` can
+/// automatically restart an outdated background `clipd` after an upgrade.
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
+    Shutdown,
     QueryClips(SearchQuery),
     GetClipContent { id: i64 },
     TouchClip { id: i64 },
@@ -46,6 +50,8 @@ pub enum IpcRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Pong {
+        #[serde(default)]
+        protocol_version: u32,
         pid: u32,
         rss_kb: u64,
         clip_count: usize,
@@ -53,9 +59,15 @@ pub enum IpcResponse {
         ignored_privacy_count: u64,
     },
     Clips(SearchResult),
-    Clip(Option<Box<ClipItem>>),
-    ClipContent(Option<ClipContent>),
-    Pinboards(Vec<Pinboard>),
+    Clip {
+        clip: Option<Box<ClipItem>>,
+    },
+    ClipContent {
+        content: Option<ClipContent>,
+    },
+    Pinboards {
+        pinboards: Vec<Pinboard>,
+    },
     Pinboard(Pinboard),
     PinnedState {
         pinned: bool,
@@ -150,14 +162,248 @@ pub async fn send_request(req: &IpcRequest) -> Result<IpcResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clip_core::{ClipKind, ClipMeta};
+
+    async fn assert_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+    {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, value)
+            .await
+            .expect("write_frame must succeed for all IPC variants");
+        let mut slice = buf.as_slice();
+        read_frame(&mut slice)
+            .await
+            .expect("read_frame must succeed for all IPC variants")
+    }
 
     #[tokio::test]
-    async fn roundtrip_frame_codec() {
-        let req = IpcRequest::Ping;
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &req).await.unwrap();
-        let mut slice = buf.as_slice();
-        let decoded: IpcRequest = read_frame(&mut slice).await.unwrap();
-        assert!(matches!(decoded, IpcRequest::Ping));
+    async fn roundtrip_all_ipc_request_and_response_variants() {
+        let sample_item = ClipItem {
+            id: 42,
+            content_hash: "abc123".into(),
+            kind: ClipKind::Text,
+            preview_text: "hello".into(),
+            title_alias: Some("Greeting".into()),
+            source_app_id: "com.apple.Terminal".into(),
+            source_app_name: "Terminal".into(),
+            source_app_icon: None,
+            accent_color: 0x3B82F6,
+            thumb_path: None,
+            byte_size: 5,
+            use_count: 1,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            meta: ClipMeta::default(),
+            pinboard_ids: vec![1],
+            ocr_text: Some("ocr".into()),
+        };
+        let sample_content = ClipContent {
+            id: 42,
+            kind: ClipKind::Text,
+            text: Some("hello world".into()),
+            html: Some("<b>hello</b>".into()),
+            rtf: Some(b"{\\rtf1 hello}".to_vec()),
+            image_path: None,
+            files: vec!["/tmp/a.txt".into()],
+            ocr_text: Some("ocr".into()),
+        };
+        let sample_pinboard = Pinboard {
+            id: 1,
+            name: "常用".into(),
+            icon: "★".into(),
+            color: 0xF59E0B,
+            sort_order: 0,
+        };
+        let sample_entry = StackEntry {
+            entry_id: 1,
+            clip_id: Some(42),
+            inline_text: None,
+            preview: "hello".into(),
+            kind: ClipKind::Text,
+        };
+
+        let requests = vec![
+            IpcRequest::Ping,
+            IpcRequest::Shutdown,
+            IpcRequest::QueryClips(SearchQuery::default()),
+            IpcRequest::GetClipContent { id: 42 },
+            IpcRequest::TouchClip { id: 42 },
+            IpcRequest::DeleteClip { id: 42 },
+            IpcRequest::RenameClip {
+                id: 42,
+                title_alias: Some("alias".into()),
+            },
+            IpcRequest::EditClipText {
+                id: 42,
+                text: "edited".into(),
+            },
+            IpcRequest::ListPinboards,
+            IpcRequest::CreatePinboard {
+                name: "Dev".into(),
+                icon: "💻".into(),
+                color: 0x3B82F6,
+            },
+            IpcRequest::UpdatePinboard {
+                id: 1,
+                name: "Dev".into(),
+                icon: "💻".into(),
+                color: 0x3B82F6,
+            },
+            IpcRequest::DeletePinboard { id: 1 },
+            IpcRequest::TogglePinboard {
+                clip_id: 42,
+                pinboard_id: 1,
+            },
+            IpcRequest::ClearHistory { keep_pinned: true },
+            IpcRequest::GetConfig,
+            IpcRequest::UpdateConfig(AppConfig::default()),
+            IpcRequest::RunCleanup,
+            IpcRequest::RunOcr { id: 42 },
+            IpcRequest::GetStack,
+            IpcRequest::SetStackActive {
+                active: true,
+                mode: StackMode::Fifo,
+            },
+            IpcRequest::StackPushClips { clip_ids: vec![42] },
+            IpcRequest::StackSplitText {
+                text: "a\nb".into(),
+            },
+            IpcRequest::StackPopNext,
+            IpcRequest::StackPopAt { index: 0 },
+            IpcRequest::StackRemoveAt { index: 0 },
+            IpcRequest::StackClear,
+            IpcRequest::SetPaused { paused: true },
+            IpcRequest::SeedMockData { count: 10 },
+        ];
+        for req in &requests {
+            let decoded: IpcRequest = assert_frame_roundtrip(req).await;
+            // Exhaustive match forces compile-time coverage when new request variants are added.
+            match decoded {
+                IpcRequest::Ping
+                | IpcRequest::Shutdown
+                | IpcRequest::QueryClips(_)
+                | IpcRequest::GetClipContent { .. }
+                | IpcRequest::TouchClip { .. }
+                | IpcRequest::DeleteClip { .. }
+                | IpcRequest::RenameClip { .. }
+                | IpcRequest::EditClipText { .. }
+                | IpcRequest::ListPinboards
+                | IpcRequest::CreatePinboard { .. }
+                | IpcRequest::UpdatePinboard { .. }
+                | IpcRequest::DeletePinboard { .. }
+                | IpcRequest::TogglePinboard { .. }
+                | IpcRequest::ClearHistory { .. }
+                | IpcRequest::GetConfig
+                | IpcRequest::UpdateConfig(_)
+                | IpcRequest::RunCleanup
+                | IpcRequest::RunOcr { .. }
+                | IpcRequest::GetStack
+                | IpcRequest::SetStackActive { .. }
+                | IpcRequest::StackPushClips { .. }
+                | IpcRequest::StackSplitText { .. }
+                | IpcRequest::StackPopNext
+                | IpcRequest::StackPopAt { .. }
+                | IpcRequest::StackRemoveAt { .. }
+                | IpcRequest::StackClear
+                | IpcRequest::SetPaused { .. }
+                | IpcRequest::SeedMockData { .. } => {}
+            }
+        }
+
+        let responses = vec![
+            IpcResponse::Pong {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                pid: 1234,
+                rss_kb: 16384,
+                clip_count: 61,
+                paused: false,
+                ignored_privacy_count: 2,
+            },
+            IpcResponse::Clips(SearchResult {
+                items: vec![sample_item.clone()],
+                total_count: 1,
+                query_ms: 0.42,
+            }),
+            IpcResponse::Clip {
+                clip: Some(Box::new(sample_item)),
+            },
+            IpcResponse::Clip { clip: None },
+            IpcResponse::ClipContent {
+                content: Some(sample_content),
+            },
+            IpcResponse::ClipContent { content: None },
+            IpcResponse::Pinboards {
+                pinboards: vec![sample_pinboard.clone()],
+            },
+            IpcResponse::Pinboards { pinboards: vec![] },
+            IpcResponse::Pinboard(sample_pinboard),
+            IpcResponse::PinnedState { pinned: true },
+            IpcResponse::Config(AppConfig::default()),
+            IpcResponse::Cleanup(CleanupReport::default()),
+            IpcResponse::OcrText {
+                id: 42,
+                text: "hello".into(),
+            },
+            IpcResponse::Stack(StackState {
+                active: true,
+                mode: StackMode::Fifo,
+                items: vec![sample_entry.clone()],
+            }),
+            IpcResponse::StackPopped {
+                entry: Some(sample_entry),
+                state: StackState::default(),
+            },
+            IpcResponse::StackPopped {
+                entry: None,
+                state: StackState::default(),
+            },
+            IpcResponse::Seeded {
+                count: 10,
+                elapsed_ms: 1.5,
+            },
+            IpcResponse::Ok,
+            IpcResponse::Error {
+                message: "boom".into(),
+            },
+        ];
+        for resp in &responses {
+            let decoded: IpcResponse = assert_frame_roundtrip(resp).await;
+            // Exhaustive match forces compile-time coverage when new response variants are added.
+            match decoded {
+                IpcResponse::Pong { .. }
+                | IpcResponse::Clips(_)
+                | IpcResponse::Clip { .. }
+                | IpcResponse::ClipContent { .. }
+                | IpcResponse::Pinboards { .. }
+                | IpcResponse::Pinboard(_)
+                | IpcResponse::PinnedState { .. }
+                | IpcResponse::Config(_)
+                | IpcResponse::Cleanup(_)
+                | IpcResponse::OcrText { .. }
+                | IpcResponse::Stack(_)
+                | IpcResponse::StackPopped { .. }
+                | IpcResponse::Seeded { .. }
+                | IpcResponse::Ok
+                | IpcResponse::Error { .. } => {}
+            }
+        }
+
+        // Legacy Pong JSON without `protocol_version` must still deserialize as version 0
+        // so `clip-ui` can cleanly detect and replace older background `clipd` instances.
+        let legacy_pong = br#"{"type":"pong","pid":98541,"rss_kb":18000,"clip_count":61,"paused":false,"ignored_privacy_count":0}"#;
+        let parsed: IpcResponse = serde_json::from_slice(legacy_pong).unwrap();
+        match parsed {
+            IpcResponse::Pong {
+                protocol_version,
+                pid,
+                ..
+            } => {
+                assert_eq!(protocol_version, 0);
+                assert_eq!(pid, 98541);
+            }
+            other => panic!("unexpected legacy pong parse: {other:?}"),
+        }
     }
 }

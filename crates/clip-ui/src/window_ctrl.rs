@@ -163,3 +163,27 @@ pub fn hide_window_native(window: &Window) {
         let _ = window;
     }
 }
+
+pub fn activate_app_native(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        clip_platform::macos::activate_app_deferred();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.activate(true);
+    }
+}
+
+pub fn hide_app_native(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        clip_platform::macos::hide_app_deferred();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.hide();
+    }
+}

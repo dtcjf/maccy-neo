@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Command::Ping => match send(IpcRequest::Ping).await? {
             IpcResponse::Pong {
+                protocol_version,
                 pid,
                 rss_kb,
                 clip_count,
@@ -81,7 +82,7 @@ async fn main() -> Result<()> {
                 ignored_privacy_count,
             } => {
                 println!(
-                    "clipd OK | pid={pid} | rss={:.2} MB ({rss_kb} KiB) | clips={clip_count} | paused={paused} | privacy_blocked={ignored_privacy_count}",
+                    "clipd OK | proto=v{protocol_version} | pid={pid} | rss={:.2} MB ({rss_kb} KiB) | clips={clip_count} | paused={paused} | privacy_blocked={ignored_privacy_count}",
                     rss_kb as f64 / 1024.0
                 );
             }

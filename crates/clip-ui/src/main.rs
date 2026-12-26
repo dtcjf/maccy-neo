@@ -13,7 +13,7 @@ mod window_ctrl;
 use anyhow::Result;
 use clap::Parser;
 use clip_core::AppConfig;
-use clip_ipc::{IpcRequest, IpcResponse, send_request};
+use clip_ipc::{IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, send_request};
 use clip_platform::create_paster;
 use drawer::{DRAWER_HEIGHT, DrawerView};
 use gpui::{
@@ -138,7 +138,7 @@ fn main() -> Result<()> {
                                 view.set_self_handle(handle);
                                 window.activate_window();
                             });
-                            cx.activate(true);
+                            window_ctrl::activate_app_native(cx);
                         });
                     }
                     Err(err) => {
@@ -178,7 +178,7 @@ fn main() -> Result<()> {
                                         let _ = handle.update(cx, |view, window, cx| {
                                             view.open_settings_window(Some(window), cx);
                                         });
-                                        cx.activate(true);
+                                        window_ctrl::activate_app_native(cx);
                                     }
                                 }
                                 SystemSignal::ClearHistory => {
@@ -209,7 +209,7 @@ fn main() -> Result<()> {
                                             window.activate_window();
                                             view.on_drawer_shown(prev_app.clone(), window, cx);
                                         });
-                                        cx.activate(true);
+                                        window_ctrl::activate_app_native(cx);
                                     }
                                 }
                             }
@@ -243,9 +243,35 @@ fn schedule_smoke_exit(window: &mut gpui::Window, remaining: u32) {
 }
 
 fn ensure_daemon_running(rt: &tokio::runtime::Handle) {
-    if rt.block_on(send_request(&IpcRequest::Ping)).is_ok() {
-        return;
+    match rt.block_on(send_request(&IpcRequest::Ping)) {
+        Ok(IpcResponse::Pong {
+            protocol_version, ..
+        }) if protocol_version == IPC_PROTOCOL_VERSION => {
+            return;
+        }
+        Ok(IpcResponse::Pong {
+            protocol_version,
+            pid,
+            ..
+        }) => {
+            warn!(
+                pid,
+                running_version = protocol_version,
+                expected_version = IPC_PROTOCOL_VERSION,
+                "detected outdated clipd daemon, restarting with current version"
+            );
+            if protocol_version > 0 {
+                let _ = rt.block_on(send_request(&IpcRequest::Shutdown));
+            }
+            #[cfg(unix)]
+            if protocol_version == 0 || !wait_daemon_stopped(rt, 6) {
+                terminate_unix_pid(pid);
+            }
+            let _ = wait_daemon_stopped(rt, 30);
+        }
+        Ok(_) | Err(_) => {}
     }
+
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -261,6 +287,39 @@ fn ensure_daemon_running(rt: &tokio::runtime::Handle) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(50));
+            if let Ok(IpcResponse::Pong {
+                protocol_version, ..
+            }) = rt.block_on(send_request(&IpcRequest::Ping))
+                && protocol_version == IPC_PROTOCOL_VERSION
+            {
+                return;
+            }
+        }
+    }
+}
+
+fn wait_daemon_stopped(rt: &tokio::runtime::Handle, attempts: usize) -> bool {
+    for _ in 0..attempts {
+        if rt.block_on(send_request(&IpcRequest::Ping)).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[cfg(unix)]
+fn terminate_unix_pid(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        let _ = kill(pid as i32, SIGTERM);
     }
 }

@@ -13,8 +13,8 @@ pub use launch_agent::set_launch_at_login;
 pub use ocr::{recognize_image_bytes, recognize_image_text};
 pub use paste::MacAutoPaster;
 pub use window::{
-    cursor_screen_centered_bounds_gpui, cursor_screen_drawer_bounds_gpui, hide_window_raw,
-    reposition_window_to_cursor_screen,
+    activate_app_deferred, cursor_screen_centered_bounds_gpui, cursor_screen_drawer_bounds_gpui,
+    hide_app_deferred, hide_window_raw, reposition_window_to_cursor_screen,
 };
 
 /// Reads live resident memory size via Mach `task_info(MACH_TASK_BASIC_INFO)`.

@@ -559,9 +559,9 @@ impl DrawerView {
         self.active_modal = None;
         self.drawer_visible.set(false);
         window_ctrl::hide_window_native(window);
-        // Only call `cx.hide()` if Stack HUD isn't intentionally staying pinned on screen.
+        // Only hide the app if Stack HUD isn't intentionally staying pinned on screen.
         if restore_previous_app && self.stack_window.is_none() {
-            cx.hide();
+            window_ctrl::hide_app_native(cx);
         }
         cx.notify();
     }
@@ -604,7 +604,7 @@ impl DrawerView {
                         view.daemon_connected = false;
                     }
                 }
-                if let Ok(IpcResponse::Pinboards(boards)) = result.1 {
+                if let Ok(IpcResponse::Pinboards { pinboards: boards }) = result.1 {
                     if let Some(active) = view.active_pinboard
                         && !boards.iter().any(|b| b.id == active)
                     {
@@ -1052,7 +1052,8 @@ impl DrawerView {
                     let resp =
                         rt.block_on(send_request(&IpcRequest::GetClipContent { id: item.id }))?;
                     let content = match resp {
-                        IpcResponse::ClipContent(Some(c)) => c,
+                        IpcResponse::ClipContent { content: Some(c) } => c,
+                        IpcResponse::Error { message } => anyhow::bail!(message),
                         _ => anyhow::bail!("clip content not found"),
                     };
                     let _ = rt.block_on(send_request(&IpcRequest::TouchClip { id: item.id }));
@@ -1125,7 +1126,7 @@ impl DrawerView {
                 .spawn(async move {
                     let mut parts = Vec::with_capacity(ids.len());
                     for id in ids {
-                        if let Ok(IpcResponse::ClipContent(Some(c))) =
+                        if let Ok(IpcResponse::ClipContent { content: Some(c) }) =
                             rt.block_on(send_request(&IpcRequest::GetClipContent { id }))
                         {
                             let piece = c
@@ -1182,7 +1183,8 @@ impl DrawerView {
                     let resp =
                         rt.block_on(send_request(&IpcRequest::GetClipContent { id: item.id }))?;
                     let content = match resp {
-                        IpcResponse::ClipContent(Some(c)) => c,
+                        IpcResponse::ClipContent { content: Some(c) } => c,
+                        IpcResponse::Error { message } => anyhow::bail!(message),
                         _ => anyhow::bail!("clip content not found"),
                     };
                     let _ = rt.block_on(send_request(&IpcRequest::TouchClip { id: item.id }));
@@ -1310,7 +1312,7 @@ impl DrawerView {
                 .background_executor()
                 .spawn(async move {
                     match rt.block_on(send_request(&IpcRequest::GetClipContent { id: clip_id })) {
-                        Ok(IpcResponse::ClipContent(Some(c))) => {
+                        Ok(IpcResponse::ClipContent { content: Some(c) }) => {
                             c.text.or(c.ocr_text).unwrap_or(fallback)
                         }
                         _ => fallback,
@@ -1459,7 +1461,7 @@ impl DrawerView {
                     let text = match rt.block_on(send_request(&IpcRequest::GetClipContent {
                         id: clip_id,
                     })) {
-                        Ok(IpcResponse::ClipContent(Some(c))) => {
+                        Ok(IpcResponse::ClipContent { content: Some(c) }) => {
                             c.text.or(c.ocr_text).unwrap_or(fallback)
                         }
                         _ => fallback,
@@ -1604,7 +1606,7 @@ impl DrawerView {
                     let url = match rt.block_on(send_request(&IpcRequest::GetClipContent {
                         id: item.id,
                     })) {
-                        Ok(IpcResponse::ClipContent(Some(c))) => {
+                        Ok(IpcResponse::ClipContent { content: Some(c) }) => {
                             c.text.unwrap_or(item.preview_text)
                         }
                         _ => item.preview_text,
@@ -1635,7 +1637,7 @@ impl DrawerView {
                     let resp =
                         rt.block_on(send_request(&IpcRequest::GetClipContent { id: item.id }))?;
                     let files = match resp {
-                        IpcResponse::ClipContent(Some(c)) => c.files,
+                        IpcResponse::ClipContent { content: Some(c) } => c.files,
                         _ => vec![],
                     };
                     let Some(first) = files.first() else {
@@ -1858,7 +1860,7 @@ impl DrawerView {
                         })
                         .await;
                     let _ = this.update(cx, |view, cx| match resp {
-                        Ok(IpcResponse::Clip(Some(_))) => {
+                        Ok(IpcResponse::Clip { clip: Some(_) }) => {
                             view.status_toast = Some(if is_clearing {
                                 "已清除卡片别名".into()
                             } else {

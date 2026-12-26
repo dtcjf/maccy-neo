@@ -180,11 +180,13 @@ impl QuickLookView {
                 }
                 view.loading = false;
                 match resp {
-                    Ok(IpcResponse::ClipContent(Some(content))) => {
+                    Ok(IpcResponse::ClipContent {
+                        content: Some(content),
+                    }) => {
                         view.content = Some(content);
                         view.error = None;
                     }
-                    Ok(IpcResponse::ClipContent(None)) => {
+                    Ok(IpcResponse::ClipContent { content: None }) => {
                         view.error = Some("未找到该条目的完整内容".into());
                     }
                     Ok(IpcResponse::Error { message }) => {

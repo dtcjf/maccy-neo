@@ -137,7 +137,7 @@ impl EditClipView {
             let _ = this.update(cx, |v, cx| {
                 v.loading = false;
                 let text = match resp {
-                    Ok(IpcResponse::ClipContent(Some(c))) => c.text.unwrap_or(fallback),
+                    Ok(IpcResponse::ClipContent { content: Some(c) }) => c.text.unwrap_or(fallback),
                     _ => fallback,
                 };
                 let len = text.len();
@@ -189,7 +189,7 @@ impl EditClipView {
             let _ = this.update(cx, |v, cx| {
                 v.saving = false;
                 match resp {
-                    Ok(IpcResponse::Clip(Some(_))) => {
+                    Ok(IpcResponse::Clip { clip: Some(_) }) => {
                         let _ = drawer.update(cx, |d, drawer_win, cx| {
                             d.on_clip_edited(drawer_win, cx);
                         });

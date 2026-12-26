@@ -1,6 +1,6 @@
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
+use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::ffi::c_void;
 
@@ -176,6 +176,36 @@ pub unsafe fn hide_window_raw(ns_view: *mut c_void) {
     dispatch_main_async(move || {
         if let Some(win) = unsafe { Retained::<NSWindow>::from_raw(win_ptr as *mut NSWindow) } {
             win.orderOut(None);
+        }
+    });
+}
+
+/// Activates the current macOS app (`NSApp.activateIgnoringOtherApps(true)`) on the next
+/// GCD main-queue turn so AppKit never fires synchronous `windowDidMove:` / `windowDidBecomeKey:`
+/// delegate callbacks while GPUI holds a mutable `App` `RefCell` borrow.
+pub fn activate_app_deferred() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    dispatch_main_async(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    });
+}
+
+/// Hides the current macOS app (`NSApp.hide(None)`) on the next GCD main-queue turn so
+/// synchronous `windowDidResignKey:` callbacks never re-enter GPUI while `App` is borrowed.
+pub fn hide_app_deferred() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    dispatch_main_async(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.hide(None);
         }
     });
 }
